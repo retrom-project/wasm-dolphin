@@ -76,8 +76,8 @@ fi
 naga_dir="$root/tools/naga-spirv-wgsl"
 (
   cd "$naga_dir"
-  RUSTFLAGS="${RUSTFLAGS:+$RUSTFLAGS }--remap-path-prefix=${naga_dir}=/naga --remap-path-prefix=${CARGO_HOME}=/cargo" \
-    "$CARGO" build --locked --release --target wasm32-unknown-emscripten
+  "$CARGO" build --locked --release --target wasm32-unknown-emscripten \
+    --config "target.wasm32-unknown-emscripten.rustflags=[\"-C\",\"target-feature=+atomics,+bulk-memory,+mutable-globals\",\"--remap-path-prefix=${naga_dir}=/naga\",\"--remap-path-prefix=${CARGO_HOME}=/cargo\"]"
 )
 naga_lib="$naga_dir/target/wasm32-unknown-emscripten/release/libnaga_spirv_wgsl.a"
 if [[ ! -f "$naga_lib" ]]; then
