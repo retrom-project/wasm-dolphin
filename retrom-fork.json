@@ -1,0 +1,33 @@
+{
+  "schemaVersion": 1,
+  "forkRepository": "https://github.com/retrom-project/wasm-dolphin",
+  "defaultBranch": "retrom/ga907b37f3b9d",
+  "upstreamMirrorBranch": "main",
+  "upstreams": [
+    {
+      "role": "wasm-dolphin",
+      "repository": "https://github.com/dougchansan/wasm-dolphin",
+      "refType": "COMMIT",
+      "ref": "a907b37f3b9d9d81df68fa676adf6dc95035a1e3",
+      "commit": "a907b37f3b9d9d81df68fa676adf6dc95035a1e3"
+    },
+    {
+      "role": "dolphin",
+      "repository": "https://github.com/dolphin-emu/dolphin",
+      "refType": "COMMIT",
+      "ref": "e22551eae1c84a7e4d0b6a5c519ef4ed4ef69df1",
+      "commit": "e22551eae1c84a7e4d0b6a5c519ef4ed4ef69df1"
+    }
+  ],
+  "releaseTagPattern": "^retrom-core-ga907b37f3b9d-r[1-9][0-9]*(-rc\\.[1-9][0-9]*)?$",
+  "adapterAbi": "dolphin-host-v1",
+  "releaseAssets": [
+    "LICENSE",
+    "dolphin-audio-worklet.mjs",
+    "dolphin-core-upstream.js",
+    "dolphin-core-upstream.wasm",
+    "dolphin-retrom.mjs",
+    "dolphin-worker.mjs",
+    "rpg-runtime-release.json"
+  ]
+}

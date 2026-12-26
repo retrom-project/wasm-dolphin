@@ -487,6 +487,8 @@ std::atomic<std::uint32_t> s_last_loaded_ticks_low{0};
 std::atomic<std::uint32_t> s_last_loaded_ticks_high{0};
 std::atomic<std::uint32_t> s_last_loaded_ppc_pc{0};
 std::atomic<std::uint32_t> s_last_loaded_checkpoint_generation{0};
+std::atomic<int> s_save_state_op_status{0};
+std::atomic<int> s_load_state_op_status{0};
 
 bool BrowserMsgHandler(const char* caption, const char* text, bool yes_no, Common::MsgType style)
 {
@@ -1105,6 +1107,49 @@ int SaveStateFile(const char* path)
   Core::HostDispatchJobs(Core::System::GetInstance());
   s_core_status = "Save state to file requested";
   return 1;
+}
+
+int SaveStateFileRaw(const char* path)
+{
+  if (!s_runtime_initialized || path == nullptr || *path == '\0' ||
+      !Core::IsRunning(Core::System::GetInstance()))
+  {
+    s_save_state_op_status.store(-1, std::memory_order_release);
+    return 0;
+  }
+
+  s_save_state_op_status.store(0, std::memory_order_release);
+  State::SaveToFileSyncUncompressed(Core::System::GetInstance(), std::string(path),
+                                    &s_save_state_op_status);
+  Core::HostDispatchJobs(Core::System::GetInstance());
+  s_core_status = "Uncompressed save state requested";
+  return 1;
+}
+
+int GetSaveStateOpStatus()
+{
+  return s_save_state_op_status.load(std::memory_order_acquire);
+}
+
+int LoadStateFileChecked(const char* path)
+{
+  if (!s_runtime_initialized || path == nullptr || *path == '\0' ||
+      !Core::IsRunning(Core::System::GetInstance()))
+  {
+    s_load_state_op_status.store(-1, std::memory_order_release);
+    return 0;
+  }
+
+  s_load_state_op_status.store(0, std::memory_order_release);
+  State::LoadAsWithStatus(Core::System::GetInstance(), std::string(path), &s_load_state_op_status);
+  Core::HostDispatchJobs(Core::System::GetInstance());
+  s_core_status = "Checked load state requested";
+  return 1;
+}
+
+int GetLoadStateOpStatus()
+{
+  return s_load_state_op_status.load(std::memory_order_acquire);
 }
 
 void PumpHostJobs()

@@ -1,0 +1,174 @@
+--- a/Source/Core/Core/CMakeLists.txt
++++ b/Source/Core/Core/CMakeLists.txt
+@@ -934,7 +934,7 @@
+     "-sSTACK_SIZE=5242880"
+     "-sDEFAULT_PTHREAD_STACK_SIZE=5242880"
+     "-sPTHREAD_POOL_SIZE=16"
+-    "-sEXPORTED_FUNCTIONS=['_CoreInit','_SetVideoBackend','_SetCpuThread','_SetCpuCore','_SetCpuOverclock','_SetEmulationSpeed','_SetPresentationScale','_SetFastSoftwareRaster','_SetSoftwareTevHotCaseMode','_SetPpcWasmJitEnabled','_SetPpcProfileEnabled','_SetCachedInterpreterDisableMask','_GetCachedInterpreterDisableMask','_SetRendererFeatureMask','_GetRendererFeatureMask','_GetFrameRingEntryPtr','_GetFrameRingCapacity','_GetFrameRingEntrySize','_GetFrameRingHead','_GetPpcProfileStats','_BootDisc','_StopCore','_SetCorePaused','_ResetCore','_SaveCoreState','_LoadCoreState','_LoadStateFile','_SaveStateFile','_PumpHostJobs','_GetCoreState','_GetCoreStateName','_GetCoreStatus','_GetCoreTitle','_GetCoreTicksLow','_GetCoreTicksHigh','_GetCoreTicksPerSecond','_GetPPCPC','_GetLastLoadedCoreTicksLow','_GetLastLoadedCoreTicksHigh','_GetLastLoadedPPCPC','_GetLastLoadedCheckpointGeneration','_GetCPUCoreName','_AudioSampleRate','_AudioChannels','_AudioBufferFrames','_AudioBuffer','_MixAudio','_SetAudioMuted','_GetAudioStats','_GetPpcWasmBlockCompileCount','_GetPpcWasmBlockRunCount','_GetPpcWasmHelperStats','_SetWebGpuStateCacheEnabled','_SetWebGpuUboCacheEnabled','_SetWebGpuUboPackEnabled','_SetWebGpuGeometryPackEnabled','_SetWebGpuGeometryRangeEnabled','_SetWebGpuUploadArenaMiB','_SetWebGpuOwnershipTraceEnabled','_AcknowledgeWebGpuOwnershipTraceCapture','_GetWebGpuOwnershipTracePtr','_GetWebGpuOwnershipTraceCapacity','_SetWebGpuProducerProfileEnabled','_SetWebGpuDrawProfileEnabled','_SetWgpuDeepDiagnosticsEnabled','_SetWgpuIdleFifoTailElisionEnabled','_RunWebGpuDenseUboPacketSmoke','_RunWebGpuDenseUboRollbackSmoke','_GetWebGpuDenseUboSmokeError','_GetWebGpuStateCacheStats','_DolphinWeb_RecordModuleUs','_DolphinWeb_RecordInstanceUs','_DolphinWeb_RecordCacheHit','_DolphinWeb_RecordCacheMiss','_TestPpcWasmDirectCandidate','_TestDcbxLoopPattern','_TestPpcWasmDirectCandidateCompiles','_RunPpcWasmMultipleWordMemorySmoke','_RunPpcWasmSinglePrecisionArithmeticSmoke','_RunPpcWasmDoublePrecisionArithmeticSmoke','_RunPpcWasmPairedQuantizedMemorySmoke','_RunPpcWasmFloatCompareSmoke','_GetVideoStats','_RunWasmJitSmoke','_RunPpcWasmAddiSmoke','_RunPpcWasmStateAddiSmoke','_RunPpcWasmDolphinStateAddiSmoke','_RunPpcWasmIntegerBlockSmoke','_MountDisc','_Reset','_SetInputMask','_SetInputState','_RunFrame','_FrameWidth','_FrameHeight','_FrameBuffer','_SaveState','_LoadState','_GetFrame','_GetFrameSignalPtr','_GetGameId','_GetGameTitle','_GetMakerId','_GetPlatform','_GetRegion','_GetDiscNumber','_GetApploaderDate','_GetApploaderSize','_GetBootDolOffset','_GetBootDolSize','_GetFstOffset','_GetFstSize','_GetRawSize','_GetDataSize','_GetRootEntryCount','_GetRootEntryName','_GetRootEntryPath','_GetRootEntryIsDirectory','_GetRootEntryOffset','_GetRootEntrySize','_ReadDisc','_ReadDiscFile','_malloc','_free']"
++    "-sEXPORTED_FUNCTIONS=['_CoreInit','_SetVideoBackend','_SetCpuThread','_SetCpuCore','_SetCpuOverclock','_SetEmulationSpeed','_SetPresentationScale','_SetFastSoftwareRaster','_SetSoftwareTevHotCaseMode','_SetPpcWasmJitEnabled','_SetPpcProfileEnabled','_SetCachedInterpreterDisableMask','_GetCachedInterpreterDisableMask','_SetRendererFeatureMask','_GetRendererFeatureMask','_GetFrameRingEntryPtr','_GetFrameRingCapacity','_GetFrameRingEntrySize','_GetFrameRingHead','_GetPpcProfileStats','_BootDisc','_StopCore','_SetCorePaused','_ResetCore','_SaveCoreState','_LoadCoreState','_LoadStateFile','_SaveStateFile','_SaveStateFileRaw','_GetSaveStateOpStatus','_LoadStateFileChecked','_GetLoadStateOpStatus','_PumpHostJobs','_GetCoreState','_GetCoreStateName','_GetCoreStatus','_GetCoreTitle','_GetCoreTicksLow','_GetCoreTicksHigh','_GetCoreTicksPerSecond','_GetPPCPC','_GetLastLoadedCoreTicksLow','_GetLastLoadedCoreTicksHigh','_GetLastLoadedPPCPC','_GetLastLoadedCheckpointGeneration','_GetCPUCoreName','_AudioSampleRate','_AudioChannels','_AudioBufferFrames','_AudioBuffer','_MixAudio','_SetAudioMuted','_GetAudioStats','_GetPpcWasmBlockCompileCount','_GetPpcWasmBlockRunCount','_GetPpcWasmHelperStats','_SetWebGpuStateCacheEnabled','_SetWebGpuUboCacheEnabled','_SetWebGpuUboPackEnabled','_SetWebGpuGeometryPackEnabled','_SetWebGpuGeometryRangeEnabled','_SetWebGpuUploadArenaMiB','_SetWebGpuOwnershipTraceEnabled','_AcknowledgeWebGpuOwnershipTraceCapture','_GetWebGpuOwnershipTracePtr','_GetWebGpuOwnershipTraceCapacity','_SetWebGpuProducerProfileEnabled','_SetWebGpuDrawProfileEnabled','_SetWgpuDeepDiagnosticsEnabled','_SetWgpuIdleFifoTailElisionEnabled','_RunWebGpuDenseUboPacketSmoke','_RunWebGpuDenseUboRollbackSmoke','_GetWebGpuDenseUboSmokeError','_GetWebGpuStateCacheStats','_DolphinWeb_RecordModuleUs','_DolphinWeb_RecordInstanceUs','_DolphinWeb_RecordCacheHit','_DolphinWeb_RecordCacheMiss','_TestPpcWasmDirectCandidate','_TestDcbxLoopPattern','_TestPpcWasmDirectCandidateCompiles','_RunPpcWasmMultipleWordMemorySmoke','_RunPpcWasmSinglePrecisionArithmeticSmoke','_RunPpcWasmDoublePrecisionArithmeticSmoke','_RunPpcWasmPairedQuantizedMemorySmoke','_RunPpcWasmFloatCompareSmoke','_GetVideoStats','_RunWasmJitSmoke','_RunPpcWasmAddiSmoke','_RunPpcWasmStateAddiSmoke','_RunPpcWasmDolphinStateAddiSmoke','_RunPpcWasmIntegerBlockSmoke','_MountDisc','_Reset','_SetInputMask','_SetInputState','_RunFrame','_FrameWidth','_FrameHeight','_FrameBuffer','_SaveState','_LoadState','_GetFrame','_GetFrameSignalPtr','_GetGameId','_GetGameTitle','_GetMakerId','_GetPlatform','_GetRegion','_GetDiscNumber','_GetApploaderDate','_GetApploaderSize','_GetBootDolOffset','_GetBootDolSize','_GetFstOffset','_GetFstSize','_GetRawSize','_GetDataSize','_GetRootEntryCount','_GetRootEntryName','_GetRootEntryPath','_GetRootEntryIsDirectory','_GetRootEntryOffset','_GetRootEntrySize','_ReadDisc','_ReadDiscFile','_malloc','_free']"
+     # WORKERFS and NODEFS are named here so they survive dead-code
+     # elimination. -lworkerfs.js / -lnodefs.js above only make the JS
+     # libraries available to the link; current Emscripten still drops a JS
+@@ -953,6 +953,10 @@
+     # not. The copy reads File::GetSysDirectory(), which this build fixes at
+     # /dolphin-sys (see Source/Core/Common/FileUtil.cpp). Embedding is ~183KB.
+     "SHELL:--embed-file ${CMAKE_SOURCE_DIR}/Data/Sys/Wii@/dolphin-sys/Wii"
++    # Retrom: embed Dolphin's open-source GameCube replacement IPL fonts
++    # (font_western.bin / font_japanese.bin) and free DSP ROMs at /dolphin-sys/GC
++    # (~288KB) so GC titles rendering BIOS/IPL fonts have complete font data.
++    "SHELL:--embed-file ${CMAKE_SOURCE_DIR}/Data/Sys/GC@/dolphin-sys/GC"
+     # Day-7 persistent JIT cache: this pre-js installs a pthread-side
+     # message receiver for "dolphin-jit-cache" payloads. Each pthread
+     # stashes the cache map (Map<hashHex, WebAssembly.Module>) on its
+--- a/Source/Core/Core/State.cpp
++++ b/Source/Core/Core/State.cpp
+@@ -353,19 +353,21 @@
+   }
+ }
+ 
+-static void CreateExtendedHeader(StateExtendedHeader& extended_header, size_t uncompressed_size)
++static void CreateExtendedHeader(StateExtendedHeader& extended_header, size_t uncompressed_size,
++                                 bool compress = s_use_compression)
+ {
+   StateExtendedBaseHeader& base_header = extended_header.base_header;
+   base_header.header_version = EXTENDED_HEADER_VERSION;
+   base_header.compression_type =
+-      s_use_compression ? CompressionType::LZ4 : CompressionType::Uncompressed;
++      compress ? CompressionType::LZ4 : CompressionType::Uncompressed;
+   base_header.payload_offset = COMPRESSED_DATA_OFFSET;
+   base_header.uncompressed_size = uncompressed_size;
+ 
+   // If more fields are added to StateExtendedHeader, set them here.
+ }
+ 
+-static void WriteHeadersToFile(size_t uncompressed_size, File::IOFile& f)
++static void WriteHeadersToFile(size_t uncompressed_size, File::IOFile& f,
++                               bool compress = s_use_compression)
+ {
+   StateHeader header{};
+   SConfig::GetInstance().GetGameID().copy(header.legacy_header.game_id,
+@@ -377,7 +379,7 @@
+   header.version_header.version_string_length = static_cast<u32>(header.version_string.length());
+ 
+   StateExtendedHeader extended_header{};
+-  CreateExtendedHeader(extended_header, uncompressed_size);
++  CreateExtendedHeader(extended_header, uncompressed_size, compress);
+ 
+   f.WriteArray(&header.legacy_header, 1);
+   f.WriteArray(&header.version_header, 1);
+@@ -533,6 +535,43 @@
+       });
+ }
+ 
++// Retrom: synchronous uncompressed save state for single-layer public gzip
++// compression at the retrom-runtime boundary. Reports completion via out_status
++// (1 = written, -1 = failed).
++void SaveToFileSyncUncompressed(Core::System& system, std::string filename,
++                                std::atomic<int>* out_status)
++{
++  Core::RunOnCPUThread(
++      system, [&system, filename = std::move(filename), out_status,
++               lock = GetStateSaveTaskLock()]() mutable {
++        bool ok = false;
++        const auto buffer_size_estimate = std::size_t(s_last_state_size) * 110 / 100;
++        Common::UniqueBuffer<u8> buffer{buffer_size_estimate};
++        if (const auto actual_size = SaveToBuffer(system, buffer))
++        {
++          std::string temp_filename;
++          auto temp_counter = static_cast<size_t>(Common::CurrentThreadId());
++          do
++          {
++            temp_filename = fmt::format("{}{}.tmp", filename, temp_counter);
++            ++temp_counter;
++          } while (File::Exists(temp_filename));
++
++          File::IOFile f(temp_filename, "wb");
++          if (f)
++          {
++            WriteHeadersToFile(actual_size, f, false);
++            f.WriteBytes(buffer.data(), actual_size);
++            const bool good = f.IsGood();
++            const bool closed = f.Close();
++            ok = good && closed && File::Rename(temp_filename, filename);
++          }
++        }
++        if (out_status)
++          out_status->store(ok ? 1 : -1, std::memory_order_release);
++      });
++}
++
+ static bool GetVersionFromLZO(StateHeader& header, File::IOFile& f)
+ {
+   // Just read the first block, since it will contain the full revision string
+@@ -836,7 +875,7 @@
+   ret_data.swap(buffer);
+ }
+ 
+-static void LoadAsFromCore(Core::System& system, std::string filename)
++static bool LoadAsFromCoreChecked(Core::System& system, std::string filename)
+ {
+   // Ensure all data has reached the filesystem before trying to use it.
+   s_compress_and_dump_thread.WaitForCompletion();
+@@ -892,10 +931,18 @@
+       // since we could be in an inconsistent state now (and might crash or whatever), undo.
+       UndoLoadState(system);
+     }
++    s_undo_load_buffer.reset();
+   }
+ 
+   if (s_on_after_load_callback)
+     s_on_after_load_callback();
++
++  return was_file_read && loaded_successfully;
++}
++
++static void LoadAsFromCore(Core::System& system, std::string filename)
++{
++  (void)LoadAsFromCoreChecked(system, std::move(filename));
+ }
+ 
+ void LoadAs(Core::System& system, std::string filename)
+@@ -908,6 +955,22 @@
+   });
+ }
+ 
++void LoadAsWithStatus(Core::System& system, std::string filename, std::atomic<int>* out_status)
++{
++  if (!CheckIfStateLoadIsAllowed(system))
++  {
++    if (out_status)
++      out_status->store(-1, std::memory_order_release);
++    return;
++  }
++
++  Core::RunOnCPUThread(system, [&system, filename = std::move(filename), out_status]() mutable {
++    const bool ok = LoadAsFromCoreChecked(system, std::move(filename));
++    if (out_status)
++      out_status->store(ok ? 1 : -1, std::memory_order_release);
++  });
++}
++
+ void SetOnAfterLoadCallback(AfterLoadCallbackFunc callback)
+ {
+   s_on_after_load_callback = std::move(callback);
+--- a/Source/Core/Core/State.h
++++ b/Source/Core/Core/State.h
+@@ -5,6 +5,7 @@
+ 
+ #pragma once
+ 
++#include <atomic>
+ #include <cstddef>
+ #include <functional>
+ #include <string>
+@@ -101,6 +102,10 @@
+ // the CPU thread (no async WorkQueueThread) so it flushes reliably
+ // under the Emscripten worker pthread layout. See State.cpp / §24.
+ void SaveToFileSync(Core::System& system, std::string filename);
++void SaveToFileSyncUncompressed(Core::System& system, std::string filename,
++                                std::atomic<int>* out_status);
++void LoadAsWithStatus(Core::System& system, std::string filename,
++                      std::atomic<int>* out_status);
+ 
+ void LoadLastSaved(Core::System& system, int i = 1);
+ void SaveFirstSaved(Core::System& system);

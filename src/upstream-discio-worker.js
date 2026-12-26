@@ -8,6 +8,14 @@ import {
   sanitizeDiscFileName,
   sha256Hex
 } from "./upstream-worker-protocol.js";
+import {
+  createContentIoFs,
+  createWorkerContentReader
+} from "../retrom/disc-bridge.mjs";
+import {
+  collectGcDirectoryFiles,
+  writeGcDirectoryFiles
+} from "../retrom/checkpoint.mjs";
 import { parseDolHeader } from "./dol.js";
 import { decodeWgpuSamplerState } from "./wgpu-sampler-state.js";
 import { decodePrebuiltCache } from "./prebuilt-jit-cache-format.js";
@@ -459,6 +467,7 @@ let lastInputStateGeneration = 0;
 let detachedOglCanvas = null;
 let detachedOglFrameCount = 0;
 let detachedWgpuCanvas = null;
+let detachedSoftwareCanvas = null;
 // SAB pixel transport state (Day-5). When enabled, the worker copies
 // s_framebuffer bytes into oglPixelSabView per OGL swap and increments
 // oglMetaSabView[0] atomically. Main thread reads the counter on RAF and
@@ -908,6 +917,9 @@ async function handleMessage(type, payload) {
       }
       await loadCore({
         coreUrl: payload.coreUrl,
+        wasmUrl: payload.wasmUrl ?? null,
+        skipPrebuiltCache: Boolean(payload.skipPrebuiltCache),
+        detachedSoftware: Boolean(payload.detachedSoftware),
         expectedCoreSha256: payload.expectedCoreSha256,
         canvas: payload.canvas,
         videoBackend: payload.videoBackend,
@@ -979,6 +991,18 @@ async function handleMessage(type, payload) {
       return metadataPayload();
     case "mountFile":
       return mountFile(payload.file);
+    case "mountContentBridge":
+      return mountContentBridge(payload);
+    case "waitForCoreReady":
+      return waitForCoreReady(payload);
+    case "saveCheckpointFiles":
+      return saveCheckpointFiles();
+    case "loadStateFileChecked":
+      return loadStateFileChecked(payload);
+    case "setCorePaused":
+      return setCorePausedRetrom(Boolean(payload.paused));
+    case "stopCore":
+      return stopCoreRetrom();
     case "setInputMask":
       inputMask = payload.mask >>> 0;
       api?.setInputMask(inputMask);
@@ -1431,6 +1455,9 @@ async function handleMessage(type, payload) {
 
 async function loadCore({
   coreUrl: nextCoreUrl = DEFAULT_UPSTREAM_CORE_URL,
+  wasmUrl = null,
+  skipPrebuiltCache = false,
+  detachedSoftware = false,
   expectedCoreSha256 = DEFAULT_UPSTREAM_CORE_SHA256,
   canvas = null,
   videoBackend = "Software Renderer",
@@ -1753,7 +1780,11 @@ async function loadCore({
   const detachedWgpu =
     videoBackend === "WebGPU-Real" && wgpuDetachedPresenter && !canvas &&
     typeof OffscreenCanvas === "function";
+  const useDetachedSoftware =
+    videoBackend === "Software Renderer" && detachedSoftware && !canvas &&
+    typeof OffscreenCanvas === "function";
   detachedWgpuCanvas = detachedWgpu ? new OffscreenCanvas(640, 480) : null;
+  detachedSoftwareCanvas = useDetachedSoftware ? new OffscreenCanvas(640, 480) : null;
   let moduleCanvas;
   if (videoBackend === "OGL") {
     if (readbackOgl && typeof OffscreenCanvas === "function") {
@@ -1814,6 +1845,8 @@ async function loadCore({
     postStatus("Worker SAB OGL: standalone OffscreenCanvas, pixels via SharedArrayBuffer");
   } else if (detachedWgpu) {
     workerOwnsCanvas = true;
+  } else if (useDetachedSoftware) {
+    workerOwnsCanvas = true;
   }
 
   if (isIntentionalBlankWgpuProbe(wgpuRendererWorkerProbe)) {
@@ -1828,6 +1861,9 @@ async function loadCore({
   } else if (detachedWgpuCanvas) {
     preferredPresenterBackend = "webgpu";
     await setupSoftwarePresenter(detachedWgpuCanvas, preferredPresenterBackend);
+  } else if (detachedSoftwareCanvas) {
+    preferredPresenterBackend = "2d";
+    await setupSoftwarePresenter(detachedSoftwareCanvas, preferredPresenterBackend);
   }
 
   // §28cf boot-phase timing instrumentation. Attributes the ~1s page-load
@@ -1846,7 +1882,7 @@ async function loadCore({
   // a double-fetch + extra hash pass.
   const _t_fetch = performance.now();
   const { wasmBinary, fingerprint: buildFingerprint } =
-      await fetchWasmAndFingerprint(coreUrl, expectedCoreSha256);
+      await fetchWasmAndFingerprint(coreUrl, expectedCoreSha256, wasmUrl);
   console.log(`[boot-phase] fetchWasmAndFingerprint took ${(performance.now() - _t_fetch).toFixed(1)}ms (${(wasmBinary.byteLength / 1048576).toFixed(2)}MiB)`);
   const _t_import = performance.now();
   const imported = await import(coreUrl);
@@ -1878,7 +1914,7 @@ async function loadCore({
     postStatus("jit-cache: DISABLED via ?nojitcache=1 (no IDB load/persist)");
   }
   console.log(`[boot-phase] reconcileJitCacheWithBuild took ${(performance.now() - _t_idb).toFixed(1)}ms (cache size now ${dolphinJitCacheMap.size})`);
-  if (!noJitCache && buildFingerprint) {
+  if (!noJitCache && !skipPrebuiltCache && !coreUrl.startsWith("blob:") && buildFingerprint) {
     const _t_prebuilt = performance.now();
     const seeded = await maybeSeedIdbFromPrebuiltCache(coreUrl, buildFingerprint);
     if (seeded > 0) {
@@ -1904,6 +1940,7 @@ async function loadCore({
   const _t_factory = performance.now();
   moduleInstance = await factory({
     noInitialRun: true,
+    ...(coreUrl.startsWith("blob:") ? { mainScriptUrlOrBlob: coreUrl } : {}),
     canvas: videoBackend === "OGL" ? moduleCanvas || undefined : undefined,
     wasmBinary,
     // worker_owned_webgl must be true for any OGL run. The C++ side gates
@@ -1927,7 +1964,7 @@ async function loadCore({
     dolphinEfbDiag: (DIAG_EFB_TO_CANVAS =
       (String(efbDiag) === "2" ? 2 : (efbDiag ? 1 : 0))),
     preinitializedWebGPUDevice,
-    locateFile: (path) => new URL(path, coreUrl).href,
+    locateFile: (path) => (wasmUrl && path.endsWith(".wasm")) ? wasmUrl : new URL(path, coreUrl).href,
     print: (message) => postStatus(message),
     printErr: (message) => {
       const text = String(message || "");
@@ -2414,6 +2451,10 @@ function bindApi(module) {
     loadState: cwrap("LoadState", "number", ["number"]),
     loadStateFile: optionalCwrap("LoadStateFile", "number", ["string"]),
     saveStateFile: optionalCwrap("SaveStateFile", "number", ["string"]),
+    saveStateFileRaw: optionalCwrap("SaveStateFileRaw", "number", ["string"]),
+    getSaveStateOpStatus: optionalCwrap("GetSaveStateOpStatus", "number", []),
+    loadStateFileChecked: optionalCwrap("LoadStateFileChecked", "number", ["string"]),
+    getLoadStateOpStatus: optionalCwrap("GetLoadStateOpStatus", "number", []),
     getFrame: cwrap("GetFrame", "number", []),
     getFrameSignalPtr: optionalCwrap("GetFrameSignalPtr", "number", []),
     getGameId: cwrap("GetGameId", "string", []),
@@ -2519,6 +2560,249 @@ async function mountFile(file) {
     path,
     ...framePayload()
   };
+}
+
+async function mountContentBridge(payload) {
+  if (!moduleInstance || !api) {
+    throw new Error("DOLPHIN_CORE_NOT_LOADED");
+  }
+  const { sab, sizeBytes, name, gcFiles = [] } = payload ?? {};
+  const reader = createWorkerContentReader(sab, sizeBytes);
+  const fs = moduleInstance.FS;
+  const safeName = sanitizeDiscFileName(name || "disc.iso");
+  const path = `${WORKERFS_MOUNT_DIR}/${safeName}`;
+
+  try {
+    fs.mkdir(WORKERFS_MOUNT_DIR);
+  } catch {
+    // Mount point may already exist.
+  }
+
+  if (mounted) {
+    fs.unmount(WORKERFS_MOUNT_DIR);
+    mounted = false;
+  }
+
+  if (Array.isArray(gcFiles) && gcFiles.length > 0) {
+    writeGcDirectoryFiles(
+      fs,
+      gcFiles.map((entry) => ({
+        path: entry.path,
+        bytes: entry.bytes instanceof Uint8Array ? entry.bytes : new Uint8Array(entry.bytes),
+      }))
+    );
+  }
+
+  fs.mount(createContentIoFs(fs), { file: { name: safeName, reader } }, WORKERFS_MOUNT_DIR);
+  mounted = true;
+
+  const isExecutable = /\.(?:dol|elf)$/i.test(safeName);
+  const discAccepted = Boolean(api.mountDisc(path));
+  if (!discAccepted && !isExecutable) {
+    throw new Error("DOLPHIN_DISC_REJECTED");
+  }
+
+  coreBoot = {
+    attempted: true,
+    accepted: false,
+    path,
+    skippedReason: ""
+  };
+  frameQueue = [];
+  resetPresentationBuffer();
+  lastCapturedCoreFrame = -1;
+  lastPresentedCoreFrame = -1;
+  lastPresentedAt = 0;
+  presentedFrame = 0;
+
+  if (!api.bootDisc) {
+    throw new Error("DOLPHIN_BOOT_UNAVAILABLE");
+  }
+  coreBoot.accepted = Boolean(api.bootDisc(path));
+  if (!coreBoot.accepted) {
+    throw new Error("DOLPHIN_BOOT_REJECTED");
+  }
+  rendererDiagnostics.activeVideoBackend = rendererDiagnostics.configuredVideoBackend || "unknown";
+  rendererDiagnostics.videoBackendEvidence = "SetVideoBackend invoked and BootDisc accepted";
+  api.pumpHostJobs?.();
+
+  const metadata = metadataPayload();
+  return {
+    ...metadata,
+    path,
+    ...framePayload()
+  };
+}
+
+async function waitForCoreReady(payload) {
+  if (!moduleInstance || !api) {
+    throw new Error("DOLPHIN_CORE_NOT_LOADED");
+  }
+  const timeoutMs = Math.max(1000, Math.min(120_000, Number(payload?.timeoutMs) || 30_000));
+  const deadline = performance.now() + timeoutMs;
+  let sawStartingOrRunning = false;
+  while (performance.now() < deadline) {
+    api.pumpHostJobs?.();
+    const stateName = api.getCoreStateName?.() ?? "";
+    if (stateName === "Starting" || stateName === "Running" || stateName === "Paused") {
+      sawStartingOrRunning = true;
+    } else if (sawStartingOrRunning && (stateName === "Stopping" || stateName === "Uninitialized")) {
+      throw new Error("DOLPHIN_BOOT_STOPPED");
+    }
+    const ticks = readCoreTicks();
+    const frame = api.getFrame?.() ?? 0;
+    if ((stateName === "Running" || stateName === "Paused") && (ticks > 0 || frame > 0)) {
+      return {
+        ready: true,
+        coreStateName: stateName,
+        frame,
+        ticks,
+      };
+    }
+    await new Promise((resolve) => setTimeout(resolve, 15));
+  }
+  throw new Error("DOLPHIN_BOOT_TIMEOUT");
+}
+
+async function saveCheckpointFiles() {
+  if (!moduleInstance?.FS || !api?.saveStateFileRaw || !api?.getSaveStateOpStatus) {
+    throw new Error("DOLPHIN_SAVE_STATE_UNAVAILABLE");
+  }
+  const fs = moduleInstance.FS;
+  const path = "/retrom_checkpoint.sav";
+  try { fs.unlink(path); } catch {}
+  const rc = api.saveStateFileRaw(path) | 0;
+  if (rc !== 1) {
+    throw new Error("DOLPHIN_SAVE_STATE_REJECTED");
+  }
+  const deadline = performance.now() + 30000;
+  let status = 0;
+  while (performance.now() < deadline) {
+    api.pumpHostJobs?.();
+    status = api.getSaveStateOpStatus() | 0;
+    if (status !== 0) {
+      break;
+    }
+    await new Promise((resolve) => setTimeout(resolve, 10));
+  }
+  if (status !== 1) {
+    try { fs.unlink(path); } catch {}
+    throw new Error(status === 0 ? "DOLPHIN_SAVE_STATE_TIMEOUT" : "DOLPHIN_SAVE_STATE_FAILED");
+  }
+  const stateBytes = fs.readFile(path);
+  try { fs.unlink(path); } catch {}
+  if (!stateBytes?.byteLength) {
+    throw new Error("DOLPHIN_SAVE_STATE_EMPTY");
+  }
+  const gcFiles = collectGcDirectoryFiles(fs, "/dolphin-user/GC");
+  const stateCopy = stateBytes.buffer.slice(stateBytes.byteOffset, stateBytes.byteOffset + stateBytes.byteLength);
+  const transfer = [stateCopy];
+  const serializedGc = gcFiles.map((entry) => {
+    const ab = entry.bytes.buffer.slice(entry.bytes.byteOffset, entry.bytes.byteOffset + entry.bytes.byteLength);
+    transfer.push(ab);
+    return { path: entry.path, bytes: ab };
+  });
+  return {
+    saved: true,
+    stateBytes: stateCopy,
+    gcFiles: serializedGc,
+    transfer,
+  };
+}
+
+async function loadStateFileChecked(payload) {
+  if (!moduleInstance?.FS || !api?.loadStateFileChecked || !api?.getLoadStateOpStatus) {
+    throw new Error("DOLPHIN_LOAD_STATE_UNAVAILABLE");
+  }
+  if ((api.getCoreStateName?.() ?? "") === "Starting") {
+    await waitForCoreReady({ timeoutMs: 15_000 });
+  }
+  forceWgpuMappedDrainLifecycle(WGPU_MAPPED_DRAIN_FORCE_REASONS.LOAD);
+  wgpuSparseUbo?.reset("save-state-load");
+  if (wgpuUboComputeProjectionActive) {
+    wgpuUboComputeProjection.reset("save-state-load");
+  }
+  wgpuUboComputeReconstruction?.reset("save-state-load");
+  workletAudioProducer.transition();
+
+  const fs = moduleInstance.FS;
+  const path = "/retrom_restore.sav";
+  const raw = payload?.bytes instanceof Uint8Array
+    ? payload.bytes
+    : new Uint8Array(payload?.bytes ?? []);
+  if (!raw.byteLength) {
+    throw new Error("DOLPHIN_CHECKPOINT_INVALID");
+  }
+  fs.writeFile(path, raw);
+
+  api.setWebGpuUploadArenaMiB?.(wgpuUploadArenaMiB, collectMetrics ? 1 : 0);
+  api.setWebGpuUboCacheEnabled?.(webGpuUboCacheMode());
+  api.setWebGpuUboPackEnabled?.(webGpuUboPackMode());
+  api.setWebGpuGeometryPackEnabled?.(wgpuGeometryPackEnabled ? 1 : 0);
+  api.setWebGpuGeometryRangeEnabled?.(wgpuGeometryRangeEnabled ? 1 : 0);
+
+  let status = -1;
+  ppcWasmJitTimingSuspensions += 1;
+  try {
+    const rc = api.loadStateFileChecked(path) | 0;
+    if (rc === 1) {
+      const deadline = performance.now() + 30000;
+      status = 0;
+      while (performance.now() < deadline) {
+        api.pumpHostJobs?.();
+        status = api.getLoadStateOpStatus() | 0;
+        if (status !== 0) {
+          break;
+        }
+        await new Promise((resolve) => setTimeout(resolve, 10));
+      }
+    }
+  } finally {
+    try { fs.unlink(path); } catch {}
+    resetPpcWasmJitTiming(status === 1);
+    ppcWasmJitTimingSuspensions -= 1;
+  }
+
+  api.setWebGpuUploadArenaMiB?.(wgpuUploadArenaMiB, collectMetrics ? 1 : 0);
+  api.setWebGpuUboCacheEnabled?.(webGpuUboCacheMode());
+  api.setWebGpuUboPackEnabled?.(webGpuUboPackMode());
+  api.setWebGpuGeometryPackEnabled?.(wgpuGeometryPackEnabled ? 1 : 0);
+  api.setWebGpuGeometryRangeEnabled?.(wgpuGeometryRangeEnabled ? 1 : 0);
+
+  if (status !== 1) {
+    throw new Error(status === 0 ? "DOLPHIN_LOAD_STATE_TIMEOUT" : "DOLPHIN_LOAD_STATE_FAILED");
+  }
+  return { loaded: true, ...framePayload() };
+}
+
+async function setCorePausedRetrom(paused) {
+  if (!api?.setCorePaused) {
+    throw new Error("DOLPHIN_PAUSE_UNAVAILABLE");
+  }
+  ppcWasmJitTimingSuspensions += 1;
+  resetPpcWasmJitTiming();
+  try {
+    const ok = Boolean(api.setCorePaused(paused ? 1 : 0));
+    if (!ok) {
+      throw new Error("DOLPHIN_PAUSE_FAILED");
+    }
+    ppcWasmJitCorePaused = paused;
+    workletAudioProducer.transition();
+    const coreStateName = api.getCoreStateName?.() ?? "";
+    return { paused: coreStateName === "Paused" || paused, coreStateName };
+  } finally {
+    resetPpcWasmJitTiming();
+    ppcWasmJitTimingSuspensions -= 1;
+  }
+}
+
+async function stopCoreRetrom() {
+  presentationLoopActive = false;
+  cancelWgpuReplayPump();
+  workletAudioProducer.stop();
+  try { api?.stopCore?.(); } catch {}
+  try { moduleInstance?.PThread?.terminateAllThreads?.(); } catch {}
+  return { stopped: true };
 }
 
 function configurePresentationQueue(size) {
@@ -5310,6 +5594,15 @@ function drawFrameBytesToCanvas(width, height, frameView) {
 
   renderImageData.data.set(frameView);
   renderContext.putImageData(renderImageData, 0, 0);
+  if (detachedSoftwareCanvas && typeof detachedSoftwareCanvas.transferToImageBitmap === "function") {
+    const bitmap = detachedSoftwareCanvas.transferToImageBitmap();
+    self.postMessage({
+      type: "detachedWgpuFrame",
+      bitmap,
+      width: detachedSoftwareCanvas.width,
+      height: detachedSoftwareCanvas.height
+    }, [bitmap]);
+  }
 }
 
 function joinedStats(ppcStats, videoStats, ...extraStats) {
@@ -5665,10 +5958,15 @@ async function writeDolphinJitEntryToIdb(hash, bytes) {
     }
   }
 }
-async function fetchWasmAndFingerprint(coreUrlValue, expectedSha256 = DEFAULT_UPSTREAM_CORE_SHA256) {
+async function fetchWasmAndFingerprint(
+  coreUrlValue,
+  expectedSha256 = DEFAULT_UPSTREAM_CORE_SHA256,
+  explicitWasmUrl = null
+) {
   // coreUrlValue points at the JS shim (dolphin-core-upstream.js). The
-  // wasm sits beside it under the conventional name.
-  const wasmUrl = new URL("dolphin-core-upstream.wasm", coreUrlValue).href;
+  // wasm sits beside it under the conventional name unless an explicit
+  // blob URL was provided by the Retrom host.
+  const wasmUrl = explicitWasmUrl || new URL("dolphin-core-upstream.wasm", coreUrlValue).href;
   let buffer = null;
   try {
     const resp = await fetch(wasmUrl);
@@ -5680,7 +5978,7 @@ async function fetchWasmAndFingerprint(coreUrlValue, expectedSha256 = DEFAULT_UP
     throw new Error(`Core WASM fetch failed: ${err?.message || err}`);
   }
   const actualSha256 = await sha256Hex(buffer);
-  if (actualSha256 !== expectedSha256) {
+  if (!explicitWasmUrl && expectedSha256 && actualSha256 !== expectedSha256) {
     throw new Error(`Core WASM SHA-256 mismatch: expected ${expectedSha256}, got ${actualSha256}`);
   }
   // The verified artifact digest is already available. Reuse the complete
