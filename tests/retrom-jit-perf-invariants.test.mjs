@@ -122,6 +122,14 @@ test('candidate build script and quality workflow enforce deterministic patch or
 });
 
 test('dual-core FIFO sync patch synchronizes GPReadEnable disable cleanly with seq_cst ordering', () => {
+  const jitPatch = readFileSync(
+    join(root, 'patches/dolphin-wasm/retrom/0002-retrom-ppc-wasm-jit-perf.patch'),
+    'utf8'
+  );
+  assert.match(jitPatch, /diff --git a\/Source\/Core\/VideoCommon\/CommandProcessor\.h b\/Source\/Core\/VideoCommon\/CommandProcessor\.h/);
+  assert.match(jitPatch, /\+\s*bool CanBulkGatherPipeBurst\(\) const/);
+  assert.match(jitPatch, /\+\s*void GatherPipeBurstedBytes\(u32 burst_bytes\);/);
+
   const patch = readFileSync(
     join(root, 'patches/dolphin-wasm/retrom/0003-retrom-dualcore-fifo-sync.patch'),
     'utf8'

@@ -6204,3 +6204,19 @@ index 514be35..e16c6e2 100644
  void CommandProcessorManager::UpdateInterrupts(u64 userdata)
  {
    if (userdata)
+diff --git a/Source/Core/VideoCommon/CommandProcessor.h b/Source/Core/VideoCommon/CommandProcessor.h
+index 976592c829..0a6159e27d 100644
+--- a/Source/Core/VideoCommon/CommandProcessor.h
++++ b/Source/Core/VideoCommon/CommandProcessor.h
+@@ -172,6 +172,11 @@ public:
+   void SetCPStatusFromGPU();
+   void SetCPStatusFromCPU();
+   void GatherPipeBursted();
++  bool CanBulkGatherPipeBurst() const
++  {
++    return m_cp_ctrl_reg.GPReadEnable && m_cp_ctrl_reg.GPLinkEnable;
++  }
++  void GatherPipeBurstedBytes(u32 burst_bytes);
+   void UpdateInterrupts(u64 userdata);
+   void UpdateInterruptsFromVideoBackend(u64 userdata);
+ 
