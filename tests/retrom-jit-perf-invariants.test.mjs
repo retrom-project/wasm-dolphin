@@ -1,0 +1,182 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
+import { dirname, join } from 'node:path';
+import { fileURLToPath } from 'node:url';
+
+const root = join(dirname(fileURLToPath(import.meta.url)), '..');
+
+test('discio worker guards batched IDB JIT cache flushes across identity resets', () => {
+  const workerSrc = readFileSync(join(root, 'src/upstream-discio-worker.js'), 'utf8');
+  assert.match(workerSrc, /let dolphinJitIdbGeneration = 0;/);
+  assert.match(workerSrc, /const gen = dolphinJitIdbGeneration;/);
+  assert.match(workerSrc, /if \(gen !== dolphinJitIdbGeneration\)/);
+  assert.match(
+    workerSrc,
+    /if \(identity\.reset\)\s*\{[\s\S]*?dolphinJitIdbGeneration \+= 1;[\s\S]*?dolphinJitIdbWriteQueue\.length = 0;[\s\S]*?dolphinJitIdbWritesPending = 0;/
+  );
+});
+
+test('retrom PPC WASM JIT perf overlay preserves safety invariants and stays strictly generic', () => {
+  const patch = readFileSync(
+    join(root, 'patches/dolphin-wasm/retrom/0002-retrom-ppc-wasm-jit-perf.patch'),
+    'utf8'
+  );
+
+  // GPFifo bulk burst re-checks capability per iteration, checks wp >= cp_base, and guards overflow.
+  assert.match(
+    patch,
+    /while \(pipe_count >= GATHER_PIPE_SIZE && command_processor\.CanBulkGatherPipeBurst\(\)\)/
+  );
+  assert.match(patch, /wp < cp_base \|\| wp > cp_end \|\|/);
+  assert.match(
+    patch,
+    /rwd > fifo_span \|\| chunk > static_cast<size_t>\(fifo_span - rwd\) \|\|\s*\n\+\s*\(fifo\.bFF_HiWatermarkInt\.load/
+  );
+  assert.match(
+    patch,
+    /const u32 next_wp = \(burst_bytes > cp_end - wp\) \? cp_base : wp \+ burst_bytes;/
+  );
+
+  // Cross-block gather pipe flush before non-WASM MMIO / FP / interpreter transitions.
+  assert.match(patch, /CachedInterpreter::Interpret\([\s\S]*?FlushGatherPipeIfPending/);
+  assert.match(patch, /CachedInterpreter::InterpretAndCheckExceptions\([\s\S]*?FlushGatherPipeIfPending/);
+  assert.match(patch, /CachedInterpreter::HLEFunction\([\s\S]*?FlushGatherPipeIfPending/);
+  assert.match(patch, /DolphinWeb_CachedInterpreterLfs\([\s\S]*?FlushGatherPipeIfPending/);
+  assert.match(patch, /DolphinWeb_CachedInterpreterStfs\([\s\S]*?FlushGatherPipeIfPending/);
+  assert.match(patch, /DolphinWeb_CachedInterpreterLfd\([\s\S]*?FlushGatherPipeIfPending/);
+  assert.match(patch, /DolphinWeb_CachedInterpreterFctiwz\([\s\S]*?FlushGatherPipeIfPending/);
+
+  // Paired-single scalar mul/madd snapshots FC[scalar_lane] before writing FD.ps0.
+  assert.match(
+    patch,
+    /EmitStateLoadF64\(body, PsOffset\(layout, inst\.FC, scalar_lane\)\);\s*\n\+\s*EmitLocalSet\(body, 6\);/
+  );
+
+  // mcrf (OPCD 19, SUBOP10 0) copies full 64-bit CR field directly (never falls into EmitCrLogical).
+  assert.match(
+    patch,
+    /case 0:  \/\/ mcrf\s*\n\+\s*EmitStateStoreU32Prefix\(body\);\s*\n\+\s*EmitStateLoadI64\(body, CrFieldOffset\(layout, inst\.CRFS\)\);\s*\n\+\s*EmitStateStoreI64Suffix\(body, CrFieldOffset\(layout, inst\.CRFD\)\);\s*\n\+\s*return true;/
+  );
+
+  // OSInterrupt inline cache resets across Init/Shutdown/ClearCache/policy reset and re-verifies guest bytes.
+  assert.match(patch, /void ResetOsInterruptCache\(\)/);
+  assert.match(patch, /DolphinWeb_GetWasmCacheResetGeneration\(\)/);
+  assert.match(patch, /GetOsInterruptInlineTarget\(u32 destination\)[\s\S]*?MatchOsInterruptFunctionAt\(destination\)/);
+
+  // Indexed paired-single quantized load/store (psq_lx/psq_stx/psq_lux/psq_stux).
+  assert.match(patch, /bool IsPairedQuantizedIndexedCandidate\(UGeckoInstruction inst\)/);
+  assert.match(patch, /void EmitPairedQuantizedIndexedFloatMemory\(/);
+
+  // CFG region compiler scopes cyclic loops to SCC(0), promotes super-hot acyclic DAGs via
+  // Kahn topological sort with duplicate-edge guards, guards perfmon_off against MMCR0/1 writes,
+  // and gates cold acyclic short blocks.
+  assert.match(patch, /const bool root_on_cycle = \(on_cycle_mask & u64\{1\}\) != 0;/);
+  assert.match(patch, /else if \(short_promoted \|\| prefix_count >= MIN_WASM_PREFIX_INSTRUCTIONS\)/);
+  assert.match(patch, /raw_blocks\[i\]\.taken_idx != raw_blocks\[i\]\.fall_idx/);
+  assert.match(patch, /spr == SPR_MMCR0 \|\| spr == SPR_MMCR1/);
+
+  // Extended CFG instruction safety: OPCD 19 bclr uses BO_2/BI_2/LK_3; lmw/stmw track RD/RS..31.
+  assert.match(patch, /\(inst\.BO_2 & \(BO_DONT_CHECK_CONDITION \| BO_DONT_DECREMENT_FLAG\)\)/);
+  assert.match(patch, /if \(op\.inst\.OPCD == 46 \|\| op\.inst\.OPCD == 47\)/);
+  assert.match(patch, /const u32 first_r = op\.inst\.OPCD == 46 \? op\.inst\.RD : op\.inst\.RS;/);
+
+  // Direct-to-batch & 3-tier hot tables clear cleanly on Init() and ResetWasmBatches(), and
+  // consume-once raw_pc_targets + prebatch_raw_seen verify 64-bit content hash and bound size.
+  assert.match(patch, /struct HotSlot/);
+  assert.match(patch, /struct PreBatchRawEntry/);
+  assert.match(patch, /short_block_hot\.fill\(\{\}\);/);
+  assert.match(patch, /super_hot_table\.fill\(\{\}\);/);
+  assert.match(patch, /void CachedInterpreter::Init\(\)[\s\S]*?ResetWasmBatches\(true\);/);
+  assert.match(patch, /void ClearPreBatch\(\)[\s\S]*?raw_pc_targets\.clear\(\);/);
+  assert.match(patch, /if \(pool->raw_pc_targets\.size\(\) >= 8192\)/);
+  assert.match(
+    patch,
+    /raw_hash = WasmTemplatePool::HashBytes64\(extracted_instructions\);[\s\S]*?it->second\.content_hash == raw_hash[\s\S]*?pool->raw_pc_targets\.erase\(it\);/
+  );
+  assert.match(patch, /rit->second\.content_hash == raw_hash/);
+
+  // Strictly generic: no GameCube title IDs in the perf patch.
+  for (const gameId of ['GM8E01', 'GSAE01', 'PZLE01', 'GXXE01', 'GALE01', 'G4QE01']) {
+    assert.equal(patch.includes(gameId), false, `patch must not branch on game ID ${gameId}`);
+  }
+});
+
+test('candidate build script and quality workflow enforce deterministic patch ordering and invariant tests', () => {
+  const buildScript = readFileSync(join(root, '.github/rpg-runtime/build-candidate.sh'), 'utf8');
+  const workflow = readFileSync(join(root, '.github/workflows/retrom-quality.yml'), 'utf8');
+
+  assert.match(
+    buildScript,
+    /LC_ALL=C find "\$root\/patches\/dolphin-wasm\/retrom" -maxdepth 1 -type f -name '\*\.patch' -print0 \| LC_ALL=C sort -z/
+  );
+  assert.match(buildScript, /tests\/retrom-jit-perf-invariants\.test\.mjs/);
+  assert.match(
+    buildScript,
+    /RETROM_REQUIRE_NATIVE_TESTS=1 "\$node_bin" --test "\$root\/tests\/retrom-jit-codegen-exec\.test\.mjs"/
+  );
+  assert.match(workflow, /tests\/retrom-jit-perf-invariants\.test\.mjs/);
+  assert.match(workflow, /apt-get install[^\n]*\sg\+\+\s+ninja-build\b/);
+});
+
+test('dual-core FIFO sync patch synchronizes GPReadEnable disable cleanly with seq_cst ordering', () => {
+  const jitPatch = readFileSync(
+    join(root, 'patches/dolphin-wasm/retrom/0002-retrom-ppc-wasm-jit-perf.patch'),
+    'utf8'
+  );
+  assert.match(jitPatch, /diff --git a\/Source\/Core\/VideoCommon\/CommandProcessor\.h b\/Source\/Core\/VideoCommon\/CommandProcessor\.h/);
+  assert.match(jitPatch, /\+\s*bool CanBulkGatherPipeBurst\(\) const/);
+  assert.match(jitPatch, /\+\s*void GatherPipeBurstedBytes\(u32 burst_bytes\);/);
+
+  const patch = readFileSync(
+    join(root, 'patches/dolphin-wasm/retrom/0003-retrom-dualcore-fifo-sync.patch'),
+    'utf8'
+  );
+  assert.match(patch, /const bool disabling_gp_read =/);
+  assert.match(patch, /bFF_GPReadEnable\.store\(m_cp_ctrl_reg\.GPReadEnable, std::memory_order_seq_cst\)/);
+  assert.match(patch, /bFF_GPReadEnable\.load\(std::memory_order_seq_cst\)/);
+  assert.match(
+    patch,
+    /if \(disabling_gp_read && m_system\.IsDualCoreMode\(\) &&\s*\n\+\s*!m_system\.GetFifo\(\)\.UseDeterministicGPUThread\(\)\)\s*\n\+\s*\{[\s\S]*?m_system\.GetFifo\(\)\.RunGpu\(\);\s*\n\+\s*m_system\.GetFifo\(\)\.FlushGpu\(\);/
+  );
+  assert.match(patch, /if \(cp\.m_cp_ctrl_reg\.GPReadEnable\)\s*\n\+\s*system_\.GetFifo\(\)\.RunGpu\(\);/);
+  assert.match(patch, /if \(fifo_\.bFF_GPReadEnable\.load\(std::memory_order_relaxed\)\)\s*\n\+\s*system_\.GetFifo\(\)\.RunGpu\(\);/);
+  for (const gameId of ['GM8E01', 'GSAE01', 'PZLE01', 'GXXE01', 'GALE01', 'G4QE01']) {
+    assert.equal(patch.includes(gameId), false, `FIFO patch must not branch on game ID ${gameId}`);
+  }
+});
+
+test('WASM SIMD128 texture hash and global SafeTextureCacheColorSamples=0 stay strictly generic', () => {
+  const hashPatch = readFileSync(
+    join(root, 'patches/dolphin-wasm/retrom/0004-retrom-wasm-simd128-texture-hash.patch'),
+    'utf8'
+  );
+  const coreSrc = readFileSync(join(root, 'core/upstream/dolphin_web_core.cpp'), 'utf8');
+
+  assert.match(hashPatch, /#include <wasm_simd128\.h>/);
+  assert.match(hashPatch, /static u64 GetHash64_WasmSimd128\(const u8\* src, u32 len, u32 samples\)/);
+  assert.match(hashPatch, /if \(samples != 0 && \(len \/ 8\) > samples\)\s*\n\+\s*return GetMurmurHash3\(src, len, samples\);/);
+  assert.match(hashPatch, /wasm_v128_load\(p \+ 48\)/);
+  assert.match(hashPatch, /#if defined\(__wasm_simd128__\)\s*\n\+\s*s_texture_hash_func = &GetHash64_WasmSimd128;/);
+  assert.match(coreSrc, /Config::SetBase\(Config::GFX_SAFE_TEXTURE_CACHE_COLOR_SAMPLES, 0\);/);
+
+  for (const gameId of ['GM8E01', 'GSAE01', 'PZLE01', 'GXXE01', 'GALE01', 'G4QE01']) {
+    assert.equal(hashPatch.includes(gameId), false, `hash patch must not branch on game ID ${gameId}`);
+    assert.equal(coreSrc.includes(gameId), false, `dolphin_web_core.cpp must not branch on game ID ${gameId}`);
+  }
+});
+
+test('discio worker caps pre-warmed JIT warmup cleanly without raising shorter warmups', () => {
+  const workerSrc = readFileSync(join(root, 'src/upstream-discio-worker.js'), 'utf8');
+  assert.match(
+    workerSrc,
+    /const effectiveWarmup = dolphinJitCachePreWarmed\s*\?\s*Math\.min\(ppcWasmJitWarmupFrames, MINIMUM_PRE_JIT_FRAMES\)\s*:\s*ppcWasmJitWarmupFrames;/
+  );
+  assert.equal(
+    workerSrc.includes('JIT warmup gate will be skipped on this session'),
+    false,
+    'pre-warmed log message must accurately describe capping rather than skipping'
+  );
+});

@@ -1,0 +1,1416 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+
+import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { basename, dirname, join, resolve } from "node:path";
+import { fileURLToPath } from "node:url";
+import test from "node:test";
+
+const directory = dirname(fileURLToPath(import.meta.url));
+let root = directory;
+while (!existsSync(join(root, "package.json")) && dirname(root) !== root) root = dirname(root);
+assert.ok(existsSync(join(root, "package.json")), "repository root exists");
+
+const dolphinCoreDir = join(root, "vendor/dolphin/Source/Core");
+const dolphinFmtDir = join(root, "vendor/dolphin/Externals/fmt/fmt/include");
+const ciSourcePath = join(dolphinCoreDir, "Core/PowerPC/CachedInterpreter/CachedInterpreter.cpp");
+const gpFifoPath = join(dolphinCoreDir, "Core/HW/GPFifo.cpp");
+const cpPath = join(dolphinCoreDir, "VideoCommon/CommandProcessor.cpp");
+const fifoPath = join(dolphinCoreDir, "VideoCommon/Fifo.cpp");
+const hashPath = join(dolphinCoreDir, "Common/Hash.cpp");
+
+const compilerCandidates = [
+  process.env.CXX,
+  process.platform === "win32"
+    ? join(process.env.USERPROFILE ?? "", "emsdk/upstream/bin/clang++.exe")
+    : "clang++",
+  "g++",
+].filter(Boolean);
+
+const compiler = compilerCandidates.find((candidate) => {
+  const probe = spawnSync(candidate, ["--version"], { encoding: "utf8", timeout: 10000 });
+  return probe.status === 0;
+});
+
+function locateEmsdkRoot() {
+  for (const envDir of [process.env.EMSDK, process.env.EMSDK_ROOT]) {
+    if (envDir && existsSync(join(envDir, "upstream/bin/clang++"))) return envDir;
+  }
+  let probe = root;
+  for (let i = 0; i < 6; i++) {
+    const cand = join(probe, "tools/emsdk-5.0.7-linux-x64");
+    if (existsSync(join(cand, "upstream/bin/clang++"))) return cand;
+    const parent = dirname(probe);
+    if (parent === probe) break;
+    probe = parent;
+  }
+  return null;
+}
+
+const emsdkRoot = locateEmsdkRoot();
+const wasmClang = emsdkRoot ? join(emsdkRoot, "upstream/bin/clang++") : null;
+const wasmSysrootInclude = emsdkRoot ? join(emsdkRoot, "upstream/emscripten/cache/sysroot/include") : null;
+
+const requireNative = process.env.RETROM_REQUIRE_NATIVE_TESTS === "1";
+const nativeSkip = !existsSync(ciSourcePath)
+  ? (requireNative ? false : "patched Dolphin vendor sources are unavailable")
+  : !compiler
+    ? (requireNative ? false : "native C++ compiler (clang++/g++) is unavailable")
+    : false;
+const wasmSimdSkip = !existsSync(hashPath)
+  ? (requireNative ? false : "patched Dolphin vendor sources are unavailable")
+  : !wasmClang
+    ? (requireNative && (process.env.EMSDK || process.env.EMSDK_ROOT) ? false : "Emscripten wasm32 clang++ is unavailable")
+    : false;
+
+function between(source, first, next) {
+  const start = source.indexOf(first);
+  assert.ok(start >= 0, `missing start seam: ${first}`);
+  const end = source.indexOf(next, start + first.length);
+  assert.ok(end > start, `missing end seam: ${next} after ${first}`);
+  return source.slice(start, end);
+}
+
+function compileAndRun(name, source, extraFlags = []) {
+  assert.ok(compiler, "native C++ compiler is required");
+  assert.ok(existsSync(ciSourcePath), "patched CachedInterpreter.cpp is required");
+  const temporaryRoot = resolve(tmpdir());
+  const work = mkdtempSync(join(temporaryRoot, "wasm-dolphin-codegen-"));
+  const input = join(work, `${name}.cpp`);
+  const executable = join(work, process.platform === "win32" ? `${name}.exe` : name);
+  try {
+    writeFileSync(input, source);
+    const compile = spawnSync(
+      compiler,
+      [
+        "-std=c++20",
+        "-O1",
+        "-I",
+        dolphinCoreDir,
+        "-I",
+        dolphinFmtDir,
+        ...extraFlags,
+        input,
+        "-o",
+        executable,
+      ],
+      { cwd: root, encoding: "utf8", timeout: 120000 }
+    );
+    assert.equal(
+      compile.status,
+      0,
+      [compile.error?.message, compile.stderr, compile.stdout].filter(Boolean).join("\n")
+    );
+    const run = spawnSync(executable, [], { cwd: root, encoding: "utf8", timeout: 30000 });
+    assert.equal(
+      run.status,
+      0,
+      [run.error?.message, run.stderr, run.stdout].filter(Boolean).join("\n")
+    );
+    return run.stdout;
+  } finally {
+    assert.equal(dirname(resolve(work)), temporaryRoot);
+    assert.ok(basename(work).startsWith("wasm-dolphin-codegen-"));
+    rmSync(work, { recursive: true, force: true });
+  }
+}
+
+function makeTestInstance(bytes, memory, customImports = {}) {
+  const module = new WebAssembly.Module(Uint8Array.from(bytes));
+  const env = { memory };
+  for (const { kind, name } of WebAssembly.Module.imports(module)) {
+    if (kind === "function") {
+      env[name] = customImports[name] ?? (() => assert.fail(`unexpected WASM import call: ${name}`));
+    }
+  }
+  return new WebAssembly.Instance(module, { env }).exports.f;
+}
+
+test(
+  "actual WASM JIT emitter compiles and executes mcrf, CFG cyclic/acyclic+bclr+LeafCall+lmw/stmw, and psq_lx/stx/lux/stux in V8",
+  { skip: nativeSkip },
+  () => {
+    const src = readFileSync(ciSourcePath, "utf8").replaceAll("\r\n", "\n");
+    const disableBlock = between(
+      src,
+      "std::atomic<u32> s_dolphin_web_disable_mask{0};",
+      "u32 s_wasm_block_compile_count = 0;"
+    );
+    const emitterBody = between(
+      src,
+      "void EmitU32Leb(std::vector<u8>& bytes, u32 value)",
+      "std::vector<u8> BuildWasmCachedInterpreterBlockBody("
+    );
+    const blockBodyFn = between(
+      src,
+      "std::vector<u8> BuildWasmCachedInterpreterBlockBody(",
+      "\nint CompileWasmCachedInterpreterBlockForTest("
+    );
+
+    const driver = String.raw`
+#include <algorithm>
+#include <array>
+#include <atomic>
+#include <bit>
+#include <cmath>
+#include <cstdint>
+#include <cstdio>
+#include <cstring>
+#include <functional>
+#include <initializer_list>
+#include <limits>
+#include <optional>
+#include <span>
+#include <unordered_map>
+#include <utility>
+#include <vector>
+
+#include "Common/BitSet.h"
+#include "Common/CommonTypes.h"
+#include "Core/PowerPC/ConditionRegister.h"
+#include "Core/PowerPC/Gekko.h"
+
+#define DOLPHIN_WEB_STATIC_EXIT_LINKS 1
+#define DOLPHIN_WEB_STATIC_EXIT_LINK_STATS 0
+#define DOLPHIN_WASM_MEMORY_PAGES 16
+#define EM_ASM(...) ((void)0)
+
+namespace GPFifo {
+constexpr u32 GATHER_PIPE_PHYSICAL_ADDRESS = 0x0C008000;
+constexpr u32 GATHER_PIPE_SIZE = 32;
+constexpr u32 GATHER_PIPE_EXTRA_SIZE = GATHER_PIPE_SIZE * 16;
+struct Write8 {};
+}
+
+namespace PowerPC {
+struct PairedSingle {
+  u64 ps0 = 0;
+  u64 ps1 = 0;
+};
+}
+
+constexpr u64 FL_USE_FPU = (1ull << 18);
+constexpr u64 FL_LOADSTORE = (1ull << 19);
+constexpr u32 MSR_EE_MASK = 0x8000;
+constexpr u32 OS_INTERRUPT_DISABLE = 0;
+constexpr u32 OS_INTERRUPT_ENABLE = 1;
+constexpr u32 OS_INTERRUPT_RESTORE = 2;
+constexpr u32 OS_INTERRUPT_RESTORE_R3 = 3;
+
+struct GekkoOPInfo {
+  const char* opname = "op";
+  u64 flags = 0;
+  u32 num_cycles = 1;
+};
+
+namespace PPCAnalyst {
+struct CodeOp {
+  UGeckoInstruction inst{};
+  const GekkoOPInfo* opinfo = nullptr;
+  u32 address = 0;
+  BitSet32 regsIn;
+  BitSet32 regsOut;
+  BitSet32 fregsIn;
+  int fregOut = -1;
+  BitSet32 gprDiscardable;
+  bool canEndBlock = false;
+  bool skip = false;
+  bool branchIsIdleLoop = false;
+  u32 branchTo = 0xFFFFFFFFu;
+};
+}
+
+struct OsInterruptInlineTarget {
+  u32 mode = 0;
+  u32 cycles_primary = 5;
+  u32 cycles_secondary = 5;
+};
+
+static inline u64 SaturatingAddU64(u64 a, u64 b) {
+  return (std::numeric_limits<u64>::max() - a < b) ? std::numeric_limits<u64>::max() : (a + b);
+}
+
+static u32 s_wasm_regalloc_dead_store_skip_count = 0;
+static u32 s_wasm_block_reject_log_count = 0;
+static u32 s_wasm_block_emit_fail_count = 0;
+static std::unordered_map<u32, u32> s_wasm_emit_fail_key_counts;
+static std::unordered_map<u32, u32> s_wasm_emit_fail_sample_pcs;
+static u32 s_wasm_emit_state_load_u32_count = 0;
+static u32 s_wasm_emit_state_store_u32_count = 0;
+static u32 s_wasm_emit_state_load_f64_count = 0;
+static u32 s_wasm_emit_state_store_f64_count = 0;
+static u32 s_wasm_emit_state_load_i64_count = 0;
+static u32 s_wasm_emit_state_store_i64_count = 0;
+static u64 s_fmh_hoistable_groups = 0;
+static u64 s_fmh_covered_accesses = 0;
+static u64 s_fmh_total_dform_accesses = 0;
+static u64 s_fmh_xform_accesses = 0;
+static u64 s_fmh_blocks_with_hoist = 0;
+static u64 s_fmh_fire_groups = 0;
+static u64 s_fmh_fire_fast = 0;
+static u64 s_fmh_fire_slow = 0;
+
+static constexpr u32 MELEE_INPUT_STATUS_PC = 0x8037699c;
+static constexpr u32 MELEE_STATUS_FN_PC = 0x80339b4c;
+static constexpr u32 MELEE_SERVICE_POLL_PC = 0x800195d0;
+
+static inline u32 DecodeMtsprIndex(UGeckoInstruction inst) {
+  return ((inst.hex >> 16) & 0x1f) | (((inst.hex >> 11) & 0x1f) << 5);
+}
+static inline u32 DecodeMfsprIndex(UGeckoInstruction inst) {
+  return DecodeMtsprIndex(inst);
+}
+static inline bool IsDirectBranchLinkTo(UGeckoInstruction, u32, u32) { return false; }
+static inline std::optional<OsInterruptInlineTarget> GetDirectBranchOsInterruptTarget(
+    UGeckoInstruction, u32) {
+  return std::nullopt;
+}
+
+${disableBlock}
+${emitterBody}
+${blockBodyFn}
+
+static void DumpHex(const char* tag, const std::vector<u8>& mod) {
+  std::printf("%s:", tag);
+  for (u8 b : mod) std::printf("%02x", b);
+  std::printf("\n");
+}
+
+static WasmStateLayout MakeTestLayout() {
+  // Memory layout inside 1 MiB shared WASM memory:
+  // 0x00000..0x01FFF: guest PPCState (8 KiB)
+  // 0x02000..0x020FF: dequantize float[64]
+  // 0x02100..0x021FF: quantize float[64]
+  // 0x10000..0x50000: MEM1 (256 KiB)
+  WasmStateLayout l{};
+  l.gpr_offset = 0x0000;            // 32 * 4 = 0x80
+  l.ps_offset = 0x0100;             // 32 * 16 = 0x200
+  l.cr_offset = 0x0300;             // 8 * 8 = 0x40
+  l.npc_offset = 0x0344;
+  l.msr_offset = 0x0348;
+  l.fpscr_offset = 0x034c;
+  l.xer_ca_offset = 0x0350;
+  l.xer_stringctrl_offset = 0x0354;
+  l.xer_so_ov_offset = 0x0358;
+  l.exceptions_offset = 0x035c;
+  l.downcount_offset = 0x0360;
+  l.feature_flags_offset = 0x0364;
+  l.pagetable_update_pending_offset = 0x0368;
+  l.dcache_enabled_offset = 0x036c;
+  l.gather_pipe_ptr_offset = 0x0370;
+  l.gather_pipe_base_ptr_offset = 0x0374;
+  l.spr_offset = 0x0400;            // 1024 * 4 = 0x1000 -> ends at 0x1400
+  l.ram_base = 0x10000;
+  l.ram_size_real = 0x40000;
+  l.dequantize_table_base = 0x2000;
+  l.quantize_table_base = 0x2100;
+  return l;
+}
+
+static GekkoOPInfo kIntOp{"int", 0, 1};
+static GekkoOPInfo kLsOp{"ls", FL_LOADSTORE, 1};
+static GekkoOPInfo kFpOp{"fp", FL_USE_FPU, 1};
+static GekkoOPInfo kFpLsOp{"fpls", FL_USE_FPU | FL_LOADSTORE, 1};
+
+static PPCAnalyst::CodeOp MakeOp(u32 hex, u32 addr, const GekkoOPInfo* info,
+                                 BitSet32 in = {}, BitSet32 out = {}, bool end = false) {
+  PPCAnalyst::CodeOp op{};
+  op.inst.hex = hex;
+  op.opinfo = info;
+  op.address = addr;
+  op.regsIn = in;
+  op.regsOut = out;
+  op.canEndBlock = end;
+  return op;
+}
+
+int main() {
+  // Compact CR lookup embeds the host process pointer to ConditionRegister::s_crTable,
+  // which is outside the standalone V8 WebAssembly.Memory used by this test harness.
+  s_dolphin_web_disable_mask.store(DOLPHIN_WEB_DISABLE_WASM_COMPACT_CR);
+  const WasmStateLayout layout = MakeTestLayout();
+
+  // 1) mcrf cr3, cr1 (OPCD=19, CRFD=3, CRFS=1, SUBOP10=0)
+  // Encoding: (19<<26) | (3<<23) | (1<<18) | (0<<1) = 0x4d840000
+  {
+    std::vector<PPCAnalyst::CodeOp> ops = {
+      MakeOp(0x4d840000u, 0x80001000u, &kIntOp),
+    };
+    auto mod = BuildWasmCachedInterpreterBlock(ops, layout, 0x80001004u, true, false, false);
+    if (mod.empty()) return 11;
+    DumpHex("MCRF", mod);
+  }
+
+  // 2) Cyclic CFG loop with FP state locals (ps_add), downcount cache, and perfmon_off:
+  // Block 0 (0x80002000): addi r3, r3, 1; ps_add f1, f1, f2; cmpwi cr0, r3, 5; blt 0x80002000 (taken=0, fall=-1)
+  // Block 1 (0x80002010): addi r4, r3, 10; b 0x80002000 -> wait: make 2-block cyclic loop!
+  //   Block 0 (0x80002000): ps_add f1, f1, f2; addi r3, r3, 1; cmpwi cr0, r3, 4; bge exit(0x80002020) else fall Block 1
+  //   Block 1 (0x80002010): addi r4, r4, 10; b Block 0 (0x80002000)
+  {
+    WasmCfgRegionPlan plan{};
+    plan.has_cycle = true;
+    plan.needs_dispatch_table = false;
+    plan.perfmon_off = true;
+
+    WasmCfgBlock b0{};
+    b0.start_pc = 0x80002000u;
+    b0.term_kind = WasmCfgBlock::TermKind::Bc;
+    b0.taken_idx = -1;
+    b0.taken_pc = 0x80002020u;
+    b0.fall_idx = 1;
+    b0.fall_pc = 0x80002010u;
+    b0.cycles = 4;
+    // ps_add f1, f1, f2: OPCD=4, RD=1, RA=1, RB=2, SUBOP5=21 -> (4<<26)|(1<<21)|(1<<16)|(2<<11)|(21<<1) = 0x1021102a
+    b0.ops.push_back(MakeOp(0x1021102au, 0x80002000u, &kFpOp));
+    // addi r3, r3, 1: (14<<26)|(3<<21)|(3<<16)|1 = 0x38630001
+    b0.ops.push_back(MakeOp(0x38630001u, 0x80002004u, &kIntOp, BitSet32{3}, BitSet32{3}));
+    // cmpwi cr0, r3, 4: (11<<26)|(3<<16)|4 = 0x2c030004
+    b0.ops.push_back(MakeOp(0x2c030004u, 0x80002008u, &kIntOp, BitSet32{3}, {}));
+    // bge cr0, +0x14 (BO=4=00100 branch if false, BI=0 LT): (16<<26)|(4<<21)|(0<<16)|0x14 = 0x40800014
+    b0.ops.push_back(MakeOp(0x40800014u, 0x8000200cu, &kIntOp, {}, {}, true));
+
+    WasmCfgBlock b1{};
+    b1.start_pc = 0x80002010u;
+    b1.term_kind = WasmCfgBlock::TermKind::B;
+    b1.taken_idx = 0;
+    b1.taken_pc = 0x80002000u;
+    b1.cycles = 2;
+    // addi r4, r4, 10: (14<<26)|(4<<21)|(4<<16)|10 = 0x3884000a
+    b1.ops.push_back(MakeOp(0x3884000au, 0x80002010u, &kIntOp, BitSet32{4}, BitSet32{4}));
+    // b -0x14: 0x4bffffec
+    b1.ops.push_back(MakeOp(0x4bffffecu, 0x80002014u, &kIntOp, {}, {}, true));
+
+    plan.blocks.push_back(std::move(b0));
+    plan.blocks.push_back(std::move(b1));
+    auto mod = BuildWasmCfgRegionModule(plan, layout);
+    if (mod.empty()) return 12;
+    DumpHex("CFG_LOOP", mod);
+  }
+
+  // 3) Acyclic CFG DAG with BcLr + LeafCall + stmw/lmw (verifying RD/RS..31 GPR cache coherence):
+  //   Block 0 (0x80003000): cmpwi r3, 0; beqlr (BO=12, BI=2 EQ -> if r3==0 return to LR) else fall Block 1
+  //   Block 1 (0x80003008): bl leaf (leaf adds 7 to r3 and returns) -> fall Block 2
+  //   Block 2 (0x8000300c): stmw r29, 0(r5); addi r29, r29, 99; lmw r29, 0(r5); b exit(0x80003020)
+  {
+    WasmCfgRegionPlan plan{};
+    plan.has_cycle = false;
+    plan.needs_dispatch_table = false;
+    plan.perfmon_off = true;
+
+    WasmCfgBlock b0{};
+    b0.start_pc = 0x80003000u;
+    b0.term_kind = WasmCfgBlock::TermKind::BcLr;
+    b0.fall_idx = 1;
+    b0.fall_pc = 0x80003008u;
+    b0.cycles = 2;
+    b0.ops.push_back(MakeOp(0x2c030000u, 0x80003000u, &kIntOp, BitSet32{3}, {}));
+    // beqlr: OPCD=19, BO_2=12, BI_2=2, SUBOP10=16, LK_3=0 -> (19<<26)|(12<<21)|(2<<16)|(16<<1) = 0x4d820020
+    b0.ops.push_back(MakeOp(0x4d820020u, 0x80003004u, &kIntOp, {}, {}, true));
+
+    WasmCfgBlock b1{};
+    b1.start_pc = 0x80003008u;
+    b1.term_kind = WasmCfgBlock::TermKind::LeafCall;
+    b1.fall_idx = 2;
+    b1.fall_pc = 0x8000300cu;
+    b1.cycles = 1;
+    b1.ops.push_back(MakeOp(0x48000101u, 0x80003008u, &kIntOp, {}, {}, true));
+    WasmCfgLeafBlock lb0{};
+    lb0.start_pc = 0x80003108u;
+    lb0.kind = WasmCfgLeafBlock::Kind::Ret;
+    lb0.cycles = 2;
+    // addi r3, r3, 7
+    lb0.ops.push_back(MakeOp(0x38630007u, 0x80003108u, &kIntOp, BitSet32{3}, BitSet32{3}));
+    // blr
+    lb0.ops.push_back(MakeOp(0x4e800020u, 0x8000310cu, &kIntOp, {}, {}, true));
+    b1.leaf_blocks.push_back(std::move(lb0));
+
+    WasmCfgBlock b2{};
+    b2.start_pc = 0x8000300cu;
+    b2.term_kind = WasmCfgBlock::TermKind::B;
+    b2.taken_idx = -1;
+    b2.taken_pc = 0x80003020u;
+    b2.cycles = 4;
+    // stmw r29, 0(r5): (47<<26)|(29<<21)|(5<<16)|0 = 0xbfa50000
+    b2.ops.push_back(MakeOp(0xbfa50000u, 0x8000300cu, &kLsOp, BitSet32{5}, {}));
+    // addi r29, r29, 99: (14<<26)|(29<<21)|(29<<16)|99 = 0x3bbd0063
+    b2.ops.push_back(MakeOp(0x3bbd0063u, 0x80003010u, &kIntOp, BitSet32{29}, BitSet32{29}));
+    // lmw r29, 0(r5): (46<<26)|(29<<21)|(5<<16)|0 = 0xbba50000
+    b2.ops.push_back(MakeOp(0xbba50000u, 0x80003014u, &kLsOp, BitSet32{5}, {}));
+    // b +0x8
+    b2.ops.push_back(MakeOp(0x48000008u, 0x80003018u, &kIntOp, {}, {}, true));
+
+    plan.blocks.push_back(std::move(b0));
+    plan.blocks.push_back(std::move(b1));
+    plan.blocks.push_back(std::move(b2));
+    auto mod = BuildWasmCfgRegionModule(plan, layout);
+    if (mod.empty()) return 13;
+    DumpHex("CFG_DAG", mod);
+  }
+
+  // 4) psq_lx / psq_stx / psq_lux / psq_stux (OPCD=4):
+  //   a) psq_lx f1, r3, r4, Wx=0, Ix=1: (4<<26)|(1<<21)|(3<<16)|(4<<11)|(0<<10)|(1<<7)|(6<<1)
+  //   b) psq_lux f2, r3, r4, Wx=1, Ix=1: (4<<26)|(2<<21)|(3<<16)|(4<<11)|(1<<10)|(1<<7)|(38<<1)
+  //   c) psq_stx f1, r5, r4, Wx=0, Ix=2: (4<<26)|(1<<21)|(5<<16)|(4<<11)|(0<<10)|(2<<7)|(7<<1)
+  //   d) psq_stux f2, r5, r4, Wx=1, Ix=2: (4<<26)|(2<<21)|(5<<16)|(4<<11)|(1<<10)|(2<<7)|(39<<1)
+  {
+    const u32 psq_lx = (4u << 26) | (1u << 21) | (3u << 16) | (4u << 11) | (0u << 10) | (1u << 7) | (6u << 1);
+    const u32 psq_lux = (4u << 26) | (2u << 21) | (3u << 16) | (4u << 11) | (1u << 10) | (1u << 7) | (38u << 1);
+    const u32 psq_stx = (4u << 26) | (1u << 21) | (5u << 16) | (4u << 11) | (0u << 10) | (2u << 7) | (7u << 1);
+    const u32 psq_stux = (4u << 26) | (2u << 21) | (5u << 16) | (4u << 11) | (1u << 10) | (2u << 7) | (39u << 1);
+    std::vector<PPCAnalyst::CodeOp> ops = {
+      MakeOp(psq_lx,   0x80004000u, &kFpLsOp, BitSet32{3, 4}, {}),
+      MakeOp(psq_lux,  0x80004004u, &kFpLsOp, BitSet32{3, 4}, BitSet32{3}),
+      MakeOp(psq_stx,  0x80004008u, &kFpLsOp, BitSet32{5, 4}, {}),
+      MakeOp(psq_stux, 0x8000400cu, &kFpLsOp, BitSet32{5, 4}, BitSet32{5}),
+    };
+    auto mod = BuildWasmCachedInterpreterBlock(ops, layout, 0x80004010u, true, false, false);
+    if (mod.empty()) return 14;
+    DumpHex("PSQ_X", mod);
+  }
+
+  return 0;
+}
+`;
+
+    const stdout = compileAndRun("emitter_exec", driver, [
+      join(dolphinCoreDir, "Core/PowerPC/ConditionRegister.cpp"),
+    ]);
+    const modules = {};
+    for (const line of stdout.trim().split("\n")) {
+      const idx = line.indexOf(":");
+      if (idx > 0) {
+        modules[line.slice(0, idx)] = Buffer.from(line.slice(idx + 1), "hex");
+      }
+    }
+
+    const memory = new WebAssembly.Memory({ initial: 16, maximum: 16, shared: true });
+    const dv = new DataView(memory.buffer);
+    const u8 = new Uint8Array(memory.buffer);
+
+    // Offsets matching MakeTestLayout()
+    const GPR = (r) => r * 4;
+    const PS = (f, lane) => 0x0100 + (f * 2 + lane) * 8;
+    const CR = (f) => 0x0300 + f * 8;
+    const NPC = 0x0344;
+    const MSR = 0x0348;
+    const EXC = 0x035c;
+    const DC = 0x0360;
+    const SPR = (idx) => 0x0400 + idx * 4;
+    const RAM = 0x10000;
+    const DEQUANT = 0x2000;
+    const QUANT = 0x2100;
+
+    // Populate Dolphin dequantize/quantize tables (scale 0..31 = 2^-s / 2^+s, 32..63 = 2^(64-s) / 2^-(64-s))
+    for (let s = 0; s < 64; s++) {
+      const deq = s < 32 ? Math.pow(2, -s) : Math.pow(2, 64 - s);
+      const q = s < 32 ? Math.pow(2, s) : Math.pow(2, -(64 - s));
+      dv.setFloat32(DEQUANT + s * 4, deq, true);
+      dv.setFloat32(QUANT + s * 4, q, true);
+    }
+
+    // --- 1. Verify mcrf cr3, cr1 validates in V8 and copies exact 64-bit CR field ---
+    {
+      u8.fill(0, 0, 0x1500);
+      const fn = makeTestInstance(modules.MCRF, memory);
+      const sentinel = 0x123456789abcdef0n;
+      dv.setBigUint64(CR(1), sentinel, true);
+      dv.setBigUint64(CR(3), 0xdeadbeefcafebaben, true);
+      dv.setBigUint64(CR(2), 0x1111222233334444n, true);
+      assert.equal(fn(0), 0);
+      assert.equal(dv.getBigUint64(CR(3), true), sentinel, "mcrf copies full 64-bit CR field");
+      assert.equal(dv.getBigUint64(CR(2), true), 0x1111222233334444n, "neighboring CR untouched");
+      assert.equal(dv.getUint32(NPC, true), 0x80001004);
+    }
+
+    // --- 2. Verify cyclic CFG loop (FP state locals + FPR regcache + downcount cache + perfmon_off) ---
+    {
+      u8.fill(0, 0, 0x1500);
+      const fn = makeTestInstance(modules.CFG_LOOP, memory);
+      dv.setUint32(MSR, 0x00002000, true); // MSR.FP = 1, LE = 0
+      dv.setUint32(GPR(3), 0, true);
+      dv.setUint32(GPR(4), 0, true);
+      dv.setFloat64(PS(1, 0), 1.5, true);
+      dv.setFloat64(PS(1, 1), 2.5, true);
+      dv.setFloat64(PS(2, 0), 3.0, true);
+      dv.setFloat64(PS(2, 1), 4.0, true);
+      dv.setInt32(DC, 100, true);
+      dv.setUint32(EXC, 0, true);
+      assert.equal(fn(0), 0);
+      // 4 iterations of b0 (r3: 0->1->2->3->4), 3 iterations of b1 (r4: 0->10->20->30)
+      assert.equal(dv.getUint32(GPR(3), true), 4);
+      assert.equal(dv.getUint32(GPR(4), true), 30);
+      assert.equal(dv.getFloat64(PS(1, 0), true), 1.5 + 4 * 3.0);
+      assert.equal(dv.getFloat64(PS(1, 1), true), 2.5 + 4 * 4.0);
+      assert.equal(dv.getInt32(DC, true), 100 - (4 * 4 + 3 * 2));
+      assert.equal(dv.getUint32(NPC, true), 0x80002020);
+
+      // Early exit when downcount runs out mid-loop:
+      dv.setUint32(GPR(3), 0, true);
+      dv.setUint32(GPR(4), 0, true);
+      dv.setInt32(DC, 5, true); // after b0(4) + b1(2) = 6 -> dc=-1 <= 0 -> exits back to 0x80002000!
+      assert.equal(fn(0), 0);
+      assert.equal(dv.getUint32(GPR(3), true), 1);
+      assert.equal(dv.getUint32(GPR(4), true), 10);
+      assert.equal(dv.getInt32(DC, true), -1);
+      assert.equal(dv.getUint32(NPC, true), 0x80002000);
+    }
+
+    // --- 3. Verify acyclic CFG DAG (BcLr + LeafCall + stmw/lmw GPR cache coherence) ---
+    {
+      u8.fill(0, 0, 0x1500);
+      const fn = makeTestInstance(modules.CFG_DAG, memory);
+      // Case A: r3 == 0 -> beqlr taken -> returns directly to LR & ~3
+      dv.setUint32(GPR(3), 0, true);
+      dv.setUint32(SPR(8), 0x80009997, true); // LR with low bits set
+      dv.setInt32(DC, 50, true);
+      assert.equal(fn(0), 0);
+      assert.equal(dv.getUint32(NPC, true), 0x80009994);
+      assert.equal(dv.getInt32(DC, true), 48);
+
+      // Case B: r3 == 5 -> falls through -> LeafCall (+7 -> r3=12, sets LR=0x8000300c) ->
+      // stmw r29..31 to 0x80000200 -> clobber r29 (+99) -> lmw r29..31 restores original r29..31!
+      dv.setUint32(GPR(3), 5, true);
+      dv.setUint32(GPR(5), 0x80000200, true);
+      dv.setUint32(GPR(29), 0x11223344, true);
+      dv.setUint32(GPR(30), 0x55667788, true);
+      dv.setUint32(GPR(31), 0x99aabbcc, true);
+      dv.setInt32(DC, 50, true);
+      assert.equal(fn(0), 0);
+      assert.equal(dv.getUint32(GPR(3), true), 12);
+      assert.equal(dv.getUint32(SPR(8), true), 0x8000300c);
+      assert.equal(dv.getUint32(GPR(29), true), 0x11223344, "lmw restores r29 over cached clobber");
+      assert.equal(dv.getUint32(GPR(30), true), 0x55667788);
+      assert.equal(dv.getUint32(GPR(31), true), 0x99aabbcc);
+      assert.equal(dv.getUint32(RAM + 0x200, false), 0x11223344, "stmw wrote big-endian r29");
+      assert.equal(dv.getUint32(RAM + 0x208, false), 0x99aabbcc, "stmw wrote big-endian r31");
+      assert.equal(dv.getUint32(NPC, true), 0x80003020);
+    }
+
+    // --- 4. Verify psq_lx / psq_lux / psq_stx / psq_stux (float type=0 AND quantized U8/S16) ---
+    {
+      u8.fill(0, 0, 0x1500);
+      const fn = makeTestInstance(modules.PSQ_X, memory);
+      dv.setUint32(MSR, 0x00002000, true); // MSR.FP = 1
+      dv.setUint32(SPR(920), 1 << 29, true); // HID2.PSE = 1 (bit 29) — note LSQE=0!
+
+      // Subcase A: Float type=0 (GQR1=0, GQR2=0)
+      dv.setUint32(SPR(912 + 1), 0, true);
+      dv.setUint32(SPR(912 + 2), 0, true);
+      dv.setUint32(GPR(3), 0x80000400, true);
+      dv.setUint32(GPR(4), 0x10, true);
+      dv.setUint32(GPR(5), 0x80000500, true);
+      // MEM1[0x410] = { -2.25f, 7.5f } (big-endian)
+      dv.setFloat32(RAM + 0x410, -2.25, false);
+      dv.setFloat32(RAM + 0x414, 7.5, false);
+      assert.equal(fn(0), 0);
+      assert.equal(dv.getFloat64(PS(1, 0), true), -2.25);
+      assert.equal(dv.getFloat64(PS(1, 1), true), 7.5);
+      assert.equal(dv.getFloat64(PS(2, 0), true), -2.25);
+      assert.equal(dv.getFloat64(PS(2, 1), true), 1.0, "psq_lux Wx=1 sets ps1 = 1.0");
+      assert.equal(dv.getUint32(GPR(3), true), 0x80000410, "psq_lux updates RA");
+      assert.equal(dv.getUint32(GPR(5), true), 0x80000510, "psq_stux updates RA");
+      // psq_stx wrote (-2.25, 7.5) to 0x510, then psq_stux overwrote lane 0 only (-2.25) leaving lane 1 = 7.5!
+      assert.equal(dv.getFloat32(RAM + 0x510, false), -2.25);
+      assert.equal(dv.getFloat32(RAM + 0x514, false), 7.5);
+
+      // Subcase B: Quantized S16 load (GQR1: ld_type=7 S16, ld_scale=2 -> *0.25)
+      //            and U8 store (GQR2: st_type=4 U8, st_scale=1 -> *2, clamped [0,255])
+      dv.setUint32(SPR(912 + 1), (2 << 24) | (7 << 16), true);
+      dv.setUint32(SPR(912 + 2), (1 << 8) | 4, true);
+      dv.setUint32(GPR(3), 0x80000600, true);
+      dv.setUint32(GPR(4), 0x08, true);
+      dv.setUint32(GPR(5), 0x80000700, true);
+      dv.setInt16(RAM + 0x608, 40, false);   // 40 * 0.25 = 10.0 -> *2 = 20
+      dv.setInt16(RAM + 0x60a, 600, false);  // 600 * 0.25 = 150.0 -> *2 = 300 -> clamp 255
+      assert.equal(fn(0), 0);
+      assert.equal(dv.getFloat64(PS(1, 0), true), 10.0);
+      assert.equal(dv.getFloat64(PS(1, 1), true), 150.0);
+      assert.equal(dv.getFloat64(PS(2, 0), true), 10.0);
+      assert.equal(dv.getFloat64(PS(2, 1), true), 1.0);
+      assert.equal(dv.getUint8(RAM + 0x708), 20);
+      assert.equal(dv.getUint8(RAM + 0x709), 255);
+      assert.equal(dv.getUint32(GPR(3), true), 0x80000608);
+      assert.equal(dv.getUint32(GPR(5), true), 0x80000708);
+    }
+  }
+);
+
+test(
+  "actual GetOsInterruptInlineTarget & WasmTemplatePool reject stale multi-DOL / icbi code and bound raw_pc_targets",
+  { skip: nativeSkip },
+  () => {
+    const src = readFileSync(ciSourcePath, "utf8").replaceAll("\r\n", "\n");
+    const osIntSlice = between(
+      src,
+      "struct OsInterruptFunctionSlot",
+      "u32 GetOsInterruptTargetPc(u32 mode)"
+    );
+    const poolSlice = between(
+      src,
+      "struct CachedInterpreter::WasmTemplatePool",
+      "\n#endif\n\nCachedInterpreter::CachedInterpreter("
+    );
+
+    const driver = String.raw`
+#include <array>
+#include <cassert>
+#include <cstddef>
+#include <cstdint>
+#include <initializer_list>
+#include <optional>
+#include <span>
+#include <unordered_map>
+#include <vector>
+
+#include "Common/CommonTypes.h"
+#include "Core/PowerPC/Gekko.h"
+
+#define __EMSCRIPTEN__ 1
+
+constexpr u32 OS_INTERRUPT_DISABLE = 0;
+constexpr u32 OS_INTERRUPT_ENABLE = 1;
+constexpr u32 OS_INTERRUPT_RESTORE = 2;
+constexpr u32 OS_INTERRUPT_RESTORE_R3 = 3;
+constexpr std::size_t WASM_BATCH_BODY_CAP = 1u << 16;
+constexpr std::size_t WASM_BATCH_MIN = 16;
+
+struct WasmBodyTemplate {
+  std::array<u32, 16> words{};
+};
+
+struct OsInterruptInlineTarget {
+  u32 mode;
+  u32 cycles_primary;
+  u32 cycles_secondary;
+};
+
+static u32 s_fast_os_interrupt_verified_modes = 0;
+void MarkOsInterruptModeVerified(u32 mode) {
+  if (mode <= OS_INTERRUPT_RESTORE_R3) s_fast_os_interrupt_verified_modes |= 1u << mode;
+}
+
+struct MockOpInfo { u32 num_cycles = 1; };
+namespace PPCTables {
+const MockOpInfo* GetOpInfo(UGeckoInstruction, u32) {
+  static MockOpInfo info{1};
+  return &info;
+}
+}
+
+struct MockReadResult { bool valid = false; u32 hex = 0; };
+struct MockMMU {
+  std::unordered_map<u32, u32> mem;
+  MockReadResult TryReadInstruction(u32 addr) const {
+    auto it = mem.find(addr);
+    if (it == mem.end()) return {false, 0};
+    return {true, it->second};
+  }
+};
+namespace Core {
+struct System {
+  MockMMU mmu;
+  MockMMU& GetMMU() { return mmu; }
+  static System& GetInstance() { static System s; return s; }
+};
+}
+
+struct CachedInterpreter {
+  struct WasmTemplatePool;
+};
+
+u64 DolphinWeb_GetWasmCacheResetGeneration();
+
+${poolSlice}
+
+${osIntSlice}
+
+int main() {
+  auto& mem = Core::System::GetInstance().GetMMU().mem;
+  auto write_os_disable = [&](u32 base) {
+    mem[base + 0x00] = 0x7c6000a6u;  // mfmsr r3
+    mem[base + 0x04] = 0x5464045eu;  // rlwinm r4, r3, 0, 17, 15
+    mem[base + 0x08] = 0x7c800124u;  // mtmsr r4
+    mem[base + 0x0c] = 0x54638ffeu;  // rlwinm r3, r3, 17, 31, 31
+    mem[base + 0x10] = 0x4e800020u;  // blr
+  };
+
+  // DOL 1 installs OSDisableInterrupts at 0x80010000
+  write_os_disable(0x80010000u);
+  auto t1 = GetOsInterruptInlineTarget(0x80010000u);
+  assert(t1.has_value() && t1->mode == OS_INTERRUPT_DISABLE);
+  assert((s_fast_os_interrupt_verified_modes & 1u) != 0);
+
+  // A second distinct copy while DOL 1 is still live does not hijack slot 0
+  write_os_disable(0x80020000u);
+  assert(!GetOsInterruptInlineTarget(0x80020000u).has_value());
+
+  // Multi-DOL / icbi overwrites 0x80010000 with unrelated code (addi r3, r3, 1):
+  // GetOsInterruptInlineTarget MUST reject 0x80010000 and clear stale slot!
+  mem[0x80010000u] = 0x38630001u;
+  assert(!GetOsInterruptInlineTarget(0x80010000u).has_value());
+  assert((s_fast_os_interrupt_verified_modes & 1u) == 0);
+
+  // Now DOL 2's relocated OSDisableInterrupts at 0x80020000 succeeds cleanly!
+  auto t2 = GetOsInterruptInlineTarget(0x80020000u);
+  assert(t2.has_value() && t2->mode == OS_INTERRUPT_DISABLE);
+  assert(s_os_interrupt_functions[OS_INTERRUPT_DISABLE].pc == 0x80020000u);
+
+  // Reset generation bump invalidates cached OSInterrupt slots cleanly
+  ++CachedInterpreter::WasmTemplatePool::reset_generation;
+  mem[0x80020000u] = 0x60000000u;  // nop
+  assert(!GetOsInterruptInlineTarget(0x80020000u).has_value());
+  assert(s_os_interrupt_functions[OS_INTERRUPT_DISABLE].pc == 0);
+
+  // WasmTemplatePool hash + PreBatchRawEntry + ClearPreBatch invariants
+  CachedInterpreter::WasmTemplatePool pool;
+  std::vector<u8> code_a = {0x41, 0x01, 0x0b};
+  std::vector<u8> code_b = {0x41, 0x02, 0x0b};
+  const u64 ha = CachedInterpreter::WasmTemplatePool::HashBytes64(code_a);
+  const u64 hb = CachedInterpreter::WasmTemplatePool::HashBytes64(code_b);
+  assert(ha != hb);
+  pool.prebatch_raw_seen[0x80001234u] = {1, ha};
+  pool.raw_pc_targets[0x80001234u] = {{7, 0}, ha};
+  assert(pool.prebatch_raw_seen.at(0x80001234u).content_hash != hb);
+  pool.ClearPreBatch();
+  assert(pool.prebatch_raw_seen.empty());
+  assert(pool.raw_pc_targets.empty());
+  return 0;
+}
+`;
+    compileAndRun("osint_pool_exec", driver);
+  }
+);
+
+test(
+  "actual GPFifo bulk burst guards and CommandProcessor wraparound reject wp < cp_base and u32 overflow",
+  { skip: nativeSkip },
+  () => {
+    const gpSrc = readFileSync(gpFifoPath, "utf8").replaceAll("\r\n", "\n");
+    const cpSrc = readFileSync(cpPath, "utf8").replaceAll("\r\n", "\n");
+
+    const gpGuard = between(
+      gpSrc,
+      "      const u32 wp = processor_interface.m_fifo_cpu_write_pointer;",
+      "      memory.CopyToEmu(wp, m_gather_pipe + processed, chunk);"
+    );
+    const cpWrapLine = cpSrc
+      .split("\n")
+      .find((l) => l.includes("const u32 next_wp ="));
+    assert.ok(cpWrapLine, "CommandProcessor next_wp line exists");
+
+    const driver = String.raw`
+#include <algorithm>
+#include <atomic>
+#include <cassert>
+#include <cstddef>
+#include <cstdint>
+
+using u32 = std::uint32_t;
+constexpr size_t GATHER_PIPE_SIZE = 32;
+
+struct MockFifo {
+  std::atomic<u32> CPWritePointer{0};
+  std::atomic<u32> CPEnd{0};
+  std::atomic<u32> CPBase{0};
+  std::atomic<u32> CPReadWriteDistance{0};
+  std::atomic<bool> bFF_HiWatermarkInt{false};
+  u32 CPHiWatermark = 0;
+};
+struct MockPI {
+  u32 m_fifo_cpu_write_pointer = 0;
+  u32 m_fifo_cpu_end = 0;
+  u32 m_fifo_cpu_base = 0;
+};
+
+static size_t RunGpGuard(MockPI& processor_interface, MockFifo& fifo, size_t pipe_count) {
+  size_t result = 0;
+  while (true) {
+${gpGuard}
+    result = chunk;
+    break;
+  }
+  return result;
+}
+
+static u32 RunCpWrap(u32 wp, u32 cp_end, u32 cp_base, u32 burst_bytes) {
+  ${cpWrapLine}
+  return next_wp;
+}
+
+int main() {
+  MockPI pi;
+  MockFifo fifo;
+
+  // 1) Normal burst succeeds
+  pi = {0x00100020u, 0x00100100u, 0x00100000u};
+  fifo.CPWritePointer = pi.m_fifo_cpu_write_pointer;
+  fifo.CPEnd = pi.m_fifo_cpu_end;
+  fifo.CPBase = pi.m_fifo_cpu_base;
+  fifo.CPReadWriteDistance = 0x40u;
+  fifo.bFF_HiWatermarkInt = true;
+  fifo.CPHiWatermark = 0x80u;
+  assert(RunGpGuard(pi, fifo, 64) == 64);
+
+  // 2) wp < cp_base MUST be rejected (would underflow / wrap)
+  pi.m_fifo_cpu_write_pointer = 0x000fffe0u;
+  fifo.CPWritePointer = pi.m_fifo_cpu_write_pointer;
+  assert(RunGpGuard(pi, fifo, 64) == 0);
+
+  // 3) rwd near u32::MAX MUST NOT overflow rwd + chunk <= fifo_span
+  pi = {0x00100020u, 0x00100100u, 0x00100000u};
+  fifo.CPWritePointer = pi.m_fifo_cpu_write_pointer;
+  fifo.CPReadWriteDistance = 0xffffffe0u;
+  fifo.bFF_HiWatermarkInt = false;
+  assert(RunGpGuard(pi, fifo, 64) == 0);
+
+  // 4) rwd > CPHiWatermark MUST be rejected without underflow
+  fifo.CPReadWriteDistance = 0x000000a0u;
+  fifo.bFF_HiWatermarkInt = true;
+  fifo.CPHiWatermark = 0x80u;
+  assert(RunGpGuard(pi, fifo, 32) == 0);
+
+  // 5) CommandProcessor next_wp wraps cleanly at cp_end near u32::MAX without overflow
+  assert(RunCpWrap(0xffffffc0u, 0xffffffe0u, 0x00100000u, 32) == 0xffffffe0u);
+  assert(RunCpWrap(0xffffffe0u, 0xffffffe0u, 0x00100000u, 32) == 0x00100000u);
+  assert(RunCpWrap(0xffffffc0u, 0xffffffe0u, 0x00100000u, 64) == 0x00100000u);
+  return 0;
+}
+`;
+    compileAndRun("gpfifo_bounds_exec", driver);
+  }
+);
+
+test(
+  "actual CommandProcessor SetCpControlRegister + Fifo BlockingLoop sync prevents dual-core CPReadPointer clobber and CPReadWriteDistance underflow",
+  { skip: nativeSkip },
+  () => {
+    const cpSrc = readFileSync(cpPath, "utf8").replaceAll("\r\n", "\n");
+    const fifoSrc = readFileSync(fifoPath, "utf8").replaceAll("\r\n", "\n");
+
+    const setCpCtrlBody = between(
+      cpSrc,
+      "void CommandProcessorManager::SetCpControlRegister()\n{",
+      "\n  DEBUG_LOG_FMT(COMMANDPROCESSOR,"
+    );
+    const fifoWhileCond = between(
+      fifoSrc,
+      "          // check if we are able to run this buffer\n          while (",
+      "\n          {"
+    );
+    assert.match(fifoWhileCond, /fifo\.bFF_GPReadEnable\.load\(std::memory_order_seq_cst\)/);
+    assert.match(setCpCtrlBody, /bFF_GPReadEnable\.store\(m_cp_ctrl_reg\.GPReadEnable, std::memory_order_seq_cst\)/);
+
+    const driver = String.raw`
+#include <atomic>
+#include <cassert>
+#include <chrono>
+#include <cstdint>
+#include <thread>
+
+#include "Common/BlockingLoop.h"
+#include "Common/CommonTypes.h"
+
+struct MockFifoData {
+  std::atomic<u32> CPBase{0x00140000u};
+  std::atomic<u32> CPEnd{0x0017ffe0u};
+  std::atomic<u32> CPReadPointer{0};
+  std::atomic<u32> SafeCPReadPointer{0};
+  std::atomic<u32> CPWritePointer{0};
+  std::atomic<u32> CPReadWriteDistance{0};
+  std::atomic<bool> bFF_GPReadEnable{false};
+  std::atomic<bool> bFF_BPInt{false};
+  std::atomic<bool> bFF_BPEnable{false};
+  std::atomic<bool> bFF_HiWatermarkInt{false};
+  std::atomic<bool> bFF_LoWatermarkInt{false};
+  std::atomic<bool> bFF_GPLinkEnable{false};
+};
+
+struct MockCtrlReg {
+  bool GPReadEnable = false;
+  bool BPInt = false;
+  bool BPEnable = false;
+  bool FifoOverflowIntEnable = false;
+  bool FifoUnderflowIntEnable = false;
+  bool GPLinkEnable = false;
+};
+
+struct MockFifoManager {
+  Common::BlockingLoop m_gpu_mainloop;
+  bool deterministic = false;
+  std::atomic<u32> run_gpu_calls{0};
+  bool UseDeterministicGPUThread() const { return deterministic; }
+  void SyncGPUForRegisterAccess() {}
+  void RunGpu() {
+    run_gpu_calls.fetch_add(1, std::memory_order_relaxed);
+    if (!deterministic)
+      m_gpu_mainloop.Wakeup();
+  }
+  void FlushGpu() {
+    if (!deterministic)
+      m_gpu_mainloop.Wait();
+  }
+};
+
+struct MockSystem {
+  MockFifoManager fifo_mgr;
+  bool IsDualCoreMode() const { return true; }
+  MockFifoManager& GetFifo() { return fifo_mgr; }
+};
+
+struct CommandProcessorManager {
+  MockSystem& m_system;
+  MockFifoData m_fifo;
+  MockCtrlReg m_cp_ctrl_reg;
+  void SetCpControlRegister();
+};
+
+${setCpCtrlBody}
+}
+
+int main() {
+  // Verify deterministic GPU thread mode does not spuriously invoke RunGpu() on disable.
+  {
+    MockSystem det_sys;
+    det_sys.fifo_mgr.deterministic = true;
+    CommandProcessorManager det_cp{det_sys, {}, {}};
+    det_cp.m_fifo.bFF_GPReadEnable.store(true, std::memory_order_seq_cst);
+    det_cp.m_cp_ctrl_reg.GPReadEnable = false;
+    det_cp.SetCpControlRegister();
+    assert(det_sys.fifo_mgr.run_gpu_calls.load(std::memory_order_relaxed) == 0);
+  }
+
+  MockSystem sys;
+  CommandProcessorManager cp{sys, {}, {}};
+
+  std::atomic<bool> gpu_in_chunk{false};
+  std::atomic<u32> underflows{0};
+  std::atomic<u32> chunks_decoded{0};
+  std::atomic<u32> in_flight_catches{0};
+
+  // Start GPU thread and exercise all three BlockingLoop states (STATE_DONE busy-loop,
+  // STATE_NEED_EXECUTION load-only Wakeup fast path, and STATE_SLEEPING via AllowSleep).
+  sys.fifo_mgr.m_gpu_mainloop.Prepare();
+  std::thread gpu_thread([&] {
+    sys.fifo_mgr.m_gpu_mainloop.Run([&] {
+      auto& fifo = cp.m_fifo;
+      while (fifo.bFF_GPReadEnable.load(std::memory_order_seq_cst) &&
+             fifo.CPReadWriteDistance.load(std::memory_order_relaxed)) {
+        u32 readPtr = fifo.CPReadPointer.load(std::memory_order_relaxed);
+        if (readPtr == fifo.CPEnd.load(std::memory_order_relaxed))
+          readPtr = fifo.CPBase.load(std::memory_order_relaxed);
+        else
+          readPtr += 32u;
+
+        // Simulate slow Naga SPIR-V -> WGSL shader compilation inside RunFifo().
+        gpu_in_chunk.store(true, std::memory_order_release);
+        std::this_thread::sleep_for(std::chrono::microseconds(600));
+        gpu_in_chunk.store(false, std::memory_order_release);
+
+        fifo.CPReadPointer.store(readPtr, std::memory_order_relaxed);
+        const u32 prev = fifo.CPReadWriteDistance.fetch_sub(32u, std::memory_order_seq_cst);
+        if (prev < 32u)
+          underflows.fetch_add(1, std::memory_order_relaxed);
+        fifo.SafeCPReadPointer.store(readPtr, std::memory_order_relaxed);
+        chunks_decoded.fetch_add(1, std::memory_order_relaxed);
+      }
+    });
+  });
+
+  // Exercise 30 FIFO disable + reprogram cycles across STATE_DONE, STATE_NEED_EXECUTION, and STATE_SLEEPING.
+  for (u32 cycle = 0; cycle < 30; ++cycle) {
+    if (cycle % 3 == 2) {
+      sys.fifo_mgr.m_gpu_mainloop.AllowSleep();
+      std::this_thread::sleep_for(std::chrono::microseconds(200));
+    }
+    const u32 old_rd = 0x0016b800u + (cycle * 32u);
+    cp.m_fifo.CPReadPointer.store(old_rd, std::memory_order_relaxed);
+    cp.m_fifo.SafeCPReadPointer.store(old_rd, std::memory_order_relaxed);
+    cp.m_fifo.CPWritePointer.store(old_rd + 0x2000u, std::memory_order_relaxed);
+    cp.m_fifo.CPReadWriteDistance.store(0x2000u, std::memory_order_relaxed);
+
+    cp.m_cp_ctrl_reg.GPReadEnable = true;
+    cp.SetCpControlRegister();
+    sys.fifo_mgr.RunGpu();
+
+    // Wait until GPU is actively mid-chunk (simulating shader-compile stall).
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(500);
+    while (!gpu_in_chunk.load(std::memory_order_acquire) &&
+           std::chrono::steady_clock::now() < deadline) {
+      std::this_thread::yield();
+    }
+    if (gpu_in_chunk.load(std::memory_order_acquire))
+      in_flight_catches.fetch_add(1, std::memory_order_relaxed);
+
+    // On every 3rd cycle, force m_running_state into STATE_NEED_EXECUTION right before disable
+    // (simulating GatherPipeBursted) to exercise Wakeup()'s load-only fast path.
+    if (cycle % 3 == 1)
+      sys.fifo_mgr.RunGpu();
+
+    // CPU disables GPReadEnable via actual CommandProcessorManager::SetCpControlRegister().
+    cp.m_cp_ctrl_reg.GPReadEnable = false;
+    cp.SetCpControlRegister();
+
+    // Immediately reprogram FIFO registers (as GXSetGPFifo does during Zelda intro->menu transition).
+    const u32 new_base = 0x0015d1c0u;
+    cp.m_fifo.CPReadPointer.store(new_base, std::memory_order_relaxed);
+    cp.m_fifo.SafeCPReadPointer.store(new_base, std::memory_order_relaxed);
+    cp.m_fifo.CPWritePointer.store(new_base + 32u, std::memory_order_relaxed);
+    cp.m_fifo.CPReadWriteDistance.store(32u, std::memory_order_relaxed);
+
+    // Wait longer than a GPU shader-compile chunk to catch any late stale writeback.
+    std::this_thread::sleep_for(std::chrono::microseconds(1200));
+
+    assert(cp.m_fifo.CPReadPointer.load(std::memory_order_relaxed) == new_base);
+    assert(cp.m_fifo.SafeCPReadPointer.load(std::memory_order_relaxed) == new_base);
+    assert(cp.m_fifo.CPReadWriteDistance.load(std::memory_order_relaxed) == 32u);
+    assert(underflows.load(std::memory_order_relaxed) == 0);
+  }
+
+  sys.fifo_mgr.m_gpu_mainloop.Stop();
+  gpu_thread.join();
+
+  assert(chunks_decoded.load(std::memory_order_relaxed) >= 30);
+  assert(in_flight_catches.load(std::memory_order_relaxed) >= 18);
+  assert(underflows.load(std::memory_order_relaxed) == 0);
+  return 0;
+}
+`;
+    compileAndRun("dualcore_fifo_sync_exec", driver, ["-pthread"]);
+  }
+);
+
+let hostSimdRefHashes = null;
+
+test(
+  "actual Common::GetHash64_WasmSimd128 full-hashes all bytes, catches glyph/position edits, handles all tails and unaligned inputs, and respects sampled fallback",
+  { skip: nativeSkip },
+  () => {
+    const hashSrc = readFileSync(hashPath, "utf8").replaceAll("\r\n", "\n");
+    const simdBody = between(
+      hashSrc,
+      "static inline u64 MixHash64Final(u64 k)",
+      "\n#endif\n\nusing TextureHashFunction"
+    );
+
+    const driver = String.raw`
+#include <array>
+#include <bit>
+#include <cassert>
+#include <cstdint>
+#include <cstring>
+#include <unordered_set>
+#include <vector>
+
+#include "Common/CommonTypes.h"
+
+// Exact portable C++20 shim for the WASM SIMD128 intrinsics used by GetHash64_WasmSimd128.
+struct v128_t {
+  std::array<u32, 4> u{};
+};
+static inline v128_t wasm_i32x4_splat(int32_t v) {
+  const u32 uv = static_cast<u32>(v);
+  return {{uv, uv, uv, uv}};
+}
+static inline v128_t wasm_i32x4_make(int32_t a, int32_t b, int32_t c, int32_t d) {
+  return {{static_cast<u32>(a), static_cast<u32>(b), static_cast<u32>(c), static_cast<u32>(d)}};
+}
+static inline v128_t wasm_v128_load(const void* ptr) {
+  v128_t out;
+  std::memcpy(out.u.data(), ptr, 16);
+  return out;
+}
+static inline v128_t wasm_v128_xor(v128_t a, v128_t b) {
+  return {{a.u[0] ^ b.u[0], a.u[1] ^ b.u[1], a.u[2] ^ b.u[2], a.u[3] ^ b.u[3]}};
+}
+static inline v128_t wasm_i32x4_mul(v128_t a, v128_t b) {
+  return {{a.u[0] * b.u[0], a.u[1] * b.u[1], a.u[2] * b.u[2], a.u[3] * b.u[3]}};
+}
+static inline v128_t wasm_u32x4_shr(v128_t a, u32 shift) {
+  const u32 s = shift & 31u;
+  return {{a.u[0] >> s, a.u[1] >> s, a.u[2] >> s, a.u[3] >> s}};
+}
+static inline u64 wasm_u64x2_extract_lane(v128_t a, int lane) {
+  const u64 lo = a.u[lane * 2 + 0];
+  const u64 hi = a.u[lane * 2 + 1];
+  return lo | (hi << 32);
+}
+
+static u32 s_murmur_fallback_calls = 0;
+static u64 GetMurmurHash3(const u8*, u32 len, u32 samples) {
+  ++s_murmur_fallback_calls;
+  return (static_cast<u64>(len) << 32) | samples;
+}
+
+${simdBody}
+
+int main() {
+  // 1) Empty buffer (including nullptr) must be deterministic and safe
+  const u64 h_empty_null = GetHash64_WasmSimd128(nullptr, 0, 0);
+  const u8 dummy = 0x5a;
+  const u64 h_empty_ptr = GetHash64_WasmSimd128(&dummy, 0, 0);
+  assert(h_empty_null == h_empty_ptr);
+
+  // 2) Every tail length 0..191 must be immune to surrounding sentinel bytes (no OOB reads)
+  for (u32 len = 1; len < 192; ++len) {
+    std::vector<u8> a(len + 32, 0xaa);
+    std::vector<u8> b(len + 32, 0x55);
+    for (u32 i = 0; i < len; ++i) {
+      const u8 val = static_cast<u8>((i * 37u + 13u) & 0xffu);
+      a[16 + i] = val;
+      b[16 + i] = val;
+    }
+    const u64 ha = GetHash64_WasmSimd128(a.data() + 16, len, 0);
+    const u64 hb = GetHash64_WasmSimd128(b.data() + 16, len, 0);
+    assert(ha == hb);
+
+    // Changing the very last byte must change the hash
+    b[16 + len - 1] ^= 0x01u;
+    assert(GetHash64_WasmSimd128(b.data() + 16, len, 0) != ha);
+  }
+
+  // 3) Unaligned pointers produce identical hashes
+  std::vector<u8> aligned_buf(512, 0);
+  for (u32 i = 0; i < 257; ++i) aligned_buf[i] = static_cast<u8>(i * 19u + 7u);
+  const u64 h_base_align = GetHash64_WasmSimd128(aligned_buf.data(), 257, 0);
+  for (u32 off = 1; off < 16; ++off) {
+    std::vector<u8> shifted(512, 0xcc);
+    std::memcpy(shifted.data() + off, aligned_buf.data(), 257);
+    assert(GetHash64_WasmSimd128(shifted.data() + off, 257, 0) == h_base_align);
+  }
+
+  // 4) Single-bit glyph edits anywhere in a 128 KiB dynamic text texture must all produce distinct hashes
+  std::vector<u8> tex(128 * 1024, 0x00);
+  const u64 h_zero = GetHash64_WasmSimd128(tex.data(), static_cast<u32>(tex.size()), 0);
+  std::unordered_set<u64> seen{h_zero};
+  const u32 probe_offsets[] = {0, 1, 7, 15, 16, 31, 32, 48, 63, 64, 128, 1023, 32768, 65536, 98304, 131071};
+  for (u32 off : probe_offsets) {
+    tex[off] ^= 0x80u;
+    const u64 h = GetHash64_WasmSimd128(tex.data(), static_cast<u32>(tex.size()), 0);
+    assert(seen.insert(h).second);
+    tex[off] ^= 0x80u;
+  }
+
+  // 5) Lane-swap and 64-byte block-swap sensitivity (non-commutative)
+  std::vector<u8> order_a(128, 0);
+  for (u32 i = 0; i < 64; ++i) order_a[i] = static_cast<u8>(i + 1);
+  for (u32 i = 64; i < 128; ++i) order_a[i] = static_cast<u8>(200 - i);
+  std::vector<u8> swap64(128, 0);
+  std::memcpy(swap64.data(), order_a.data() + 64, 64);
+  std::memcpy(swap64.data() + 64, order_a.data(), 64);
+  std::vector<u8> swap16 = order_a;
+  std::memcpy(swap16.data(), order_a.data() + 16, 16);
+  std::memcpy(swap16.data() + 16, order_a.data(), 16);
+  const u64 hoa = GetHash64_WasmSimd128(order_a.data(), 128, 0);
+  const u64 hs64 = GetHash64_WasmSimd128(swap64.data(), 128, 0);
+  const u64 hs16 = GetHash64_WasmSimd128(swap16.data(), 128, 0);
+  assert(hoa != hs64 && hoa != hs16 && hs64 != hs16);
+
+  // 6) Sampled fallback contract: samples > 0 skips to GetMurmurHash3 iff (len / 8) > samples
+  s_murmur_fallback_calls = 0;
+  (void)GetHash64_WasmSimd128(tex.data(), 1024, 128);  // 1024 / 8 == 128 -> full SIMD path
+  assert(s_murmur_fallback_calls == 0);
+  (void)GetHash64_WasmSimd128(tex.data(), 1032, 128);  // 1032 / 8 == 129 > 128 -> sampled fallback
+  assert(s_murmur_fallback_calls == 1);
+  (void)GetHash64_WasmSimd128(tex.data(), static_cast<u32>(tex.size()), 0);  // samples == 0 -> full SIMD path
+  assert(s_murmur_fallback_calls == 1);
+
+  printf("%llx %llx %llx\n",
+         static_cast<unsigned long long>(h_empty_null),
+         static_cast<unsigned long long>(h_base_align),
+         static_cast<unsigned long long>(hoa));
+  return 0;
+}
+`;
+    const hostOut = compileAndRun("wasm_simd128_hash_exec", `#include <cstdio>\n${driver}`);
+    const [hostEmpty, hostAlign, hostOrderA] = hostOut.trim().split(/\s+/);
+    assert.ok(hostEmpty && hostAlign && hostOrderA, "host reference hashes emitted");
+    hostSimdRefHashes = {
+      empty: BigInt(`0x${hostEmpty}`),
+      align: BigInt(`0x${hostAlign}`),
+      orderA: BigInt(`0x${hostOrderA}`),
+    };
+  }
+);
+
+test(
+  "actual Common::GetHash64_WasmSimd128 compiled to wasm32 -msimd128 executes in V8 with exact bit-for-bit parity and avalanche",
+  { skip: wasmSimdSkip },
+  () => {
+    assert.ok(wasmClang && wasmSysrootInclude, "Emscripten wasm32 clang++ is required");
+    const hashSrc = readFileSync(hashPath, "utf8").replaceAll("\r\n", "\n");
+    const simdBody = between(
+      hashSrc,
+      "static inline u64 MixHash64Final(u64 k)",
+      "\n#endif\n\nusing TextureHashFunction"
+    );
+
+    const wasmCpp = String.raw`
+#include <stddef.h>
+#include <stdint.h>
+#include <wasm_simd128.h>
+
+using u8 = uint8_t;
+using u32 = uint32_t;
+using u64 = uint64_t;
+
+namespace std {
+static inline u64 rotl(u64 x, int r) noexcept {
+  return (x << r) | (x >> (64 - r));
+}
+static inline void* memcpy(void* dst, const void* src, size_t n) noexcept {
+  return __builtin_memcpy(dst, src, n);
+}
+}  // namespace std
+
+static u32 s_murmur_fallback_calls = 0;
+static u64 GetMurmurHash3(const u8*, u32 len, u32 samples) {
+  ++s_murmur_fallback_calls;
+  return (static_cast<u64>(len) << 32) | samples;
+}
+
+${simdBody}
+
+alignas(16) static u8 g_arena[256 * 1024];
+
+extern "C" {
+__attribute__((export_name("arena_ptr"))) u32 arena_ptr() {
+  return static_cast<u32>(reinterpret_cast<uintptr_t>(g_arena));
+}
+__attribute__((export_name("hash64"))) u64 hash64(u32 ptr, u32 len, u32 samples) {
+  return GetHash64_WasmSimd128(reinterpret_cast<const u8*>(static_cast<uintptr_t>(ptr)), len, samples);
+}
+__attribute__((export_name("fallback_calls"))) u32 fallback_calls() {
+  return s_murmur_fallback_calls;
+}
+__attribute__((export_name("reset_fallback_calls"))) void reset_fallback_calls() {
+  s_murmur_fallback_calls = 0;
+}
+}
+`;
+    const temporaryRoot = resolve(tmpdir());
+    const work = mkdtempSync(join(temporaryRoot, "wasm-dolphin-simd128-"));
+    const input = join(work, "hash_simd128.cpp");
+    const output = join(work, "hash_simd128.wasm");
+    try {
+      writeFileSync(input, wasmCpp);
+      const compile = spawnSync(
+        wasmClang,
+        [
+          "--target=wasm32",
+          "-std=c++20",
+          "-O3",
+          "-msimd128",
+          "-fno-exceptions",
+          "-fno-rtti",
+          "-nostdlib",
+          "-isystem",
+          wasmSysrootInclude,
+          "-Wl,--no-entry",
+          input,
+          "-o",
+          output,
+        ],
+        { cwd: root, encoding: "utf8", timeout: 60000 }
+      );
+      assert.equal(
+        compile.status,
+        0,
+        [compile.error?.message, compile.stderr, compile.stdout].filter(Boolean).join("\n")
+      );
+      const wasmBytes = readFileSync(output);
+      // Confirm real SIMD128 prefix opcode (0xfd) is present in the compiled binary
+      assert.ok(wasmBytes.includes(0xfd), "compiled wasm32 binary must contain SIMD128 (0xfd) instructions");
+      const mod = new WebAssembly.Module(wasmBytes);
+      assert.equal(WebAssembly.Module.imports(mod).length, 0);
+      const inst = new WebAssembly.Instance(mod, {});
+      const { memory, arena_ptr, hash64, fallback_calls, reset_fallback_calls } = inst.exports;
+      const base = arena_ptr();
+      const mem = new Uint8Array(memory.buffer);
+      const u64 = (v) => BigInt.asUintN(64, v);
+
+      // 1) Empty / nullptr parity with deterministic constant
+      const hNull = u64(hash64(0, 0, 0));
+      mem[base] = 0x5a;
+      assert.equal(u64(hash64(base, 0, 0)), hNull);
+
+      // 2) All lengths 1..191 with surrounding OOB sentinel guards
+      const slotA = base;
+      const slotB = base + 512;
+      for (let len = 1; len < 192; len++) {
+        mem.fill(0xaa, slotA, slotA + len + 32);
+        mem.fill(0x55, slotB, slotB + len + 32);
+        for (let i = 0; i < len; i++) {
+          const val = (i * 37 + 13) & 0xff;
+          mem[slotA + 16 + i] = val;
+          mem[slotB + 16 + i] = val;
+        }
+        const ha = u64(hash64(slotA + 16, len, 0));
+        const hb = u64(hash64(slotB + 16, len, 0));
+        assert.equal(ha, hb, `sentinel guard mismatch at len=${len}`);
+        mem[slotB + 16 + len - 1] ^= 0x01;
+        assert.notEqual(u64(hash64(slotB + 16, len, 0)), ha, `last byte flip missed at len=${len}`);
+      }
+
+      // 3) Unaligned pointer offsets +1..+15 (validates real v128.load unaligned lowering)
+      for (let i = 0; i < 257; i++) mem[slotA + i] = (i * 19 + 7) & 0xff;
+      const hAlign = u64(hash64(slotA, 257, 0));
+      if (hostSimdRefHashes) {
+        assert.equal(hNull, hostSimdRefHashes.empty, "wasm32 -msimd128 empty hash must match host C++20 reference");
+        assert.equal(hAlign, hostSimdRefHashes.align, "wasm32 -msimd128 257B hash must match host C++20 reference");
+      }
+      for (let off = 1; off < 16; off++) {
+        mem.fill(0xcc, slotB, slotB + 512);
+        mem.set(mem.subarray(slotA, slotA + 257), slotB + off);
+        assert.equal(u64(hash64(slotB + off, 257, 0)), hAlign, `unaligned mismatch at off=${off}`);
+      }
+
+      // 4) Exhaustive 1024-bit single-bit flip collision + avalanche check on 128B buffer
+      for (let i = 0; i < 128; i++) mem[slotA + i] = (i * 73 + 11) & 0xff;
+      const hBase = u64(hash64(slotA, 128, 0));
+      const seen = new Set([hBase]);
+      let totalHamming = 0;
+      for (let bit = 0; bit < 1024; bit++) {
+        const byteIdx = bit >> 3;
+        const mask = 1 << (bit & 7);
+        mem[slotA + byteIdx] ^= mask;
+        const h = u64(hash64(slotA, 128, 0));
+        assert.equal(seen.has(h), false, `collision on bit ${bit}`);
+        seen.add(h);
+        let diff = h ^ hBase;
+        while (diff) {
+          totalHamming += Number(diff & 1n);
+          diff >>= 1n;
+        }
+        mem[slotA + byteIdx] ^= mask;
+      }
+      const meanHamming = totalHamming / 1024;
+      assert.ok(meanHamming >= 28 && meanHamming <= 36, `expected ~32-bit avalanche, got ${meanHamming}`);
+
+      // 5) 128 KiB dynamic texture single-bit glyph edits + sampled fallback boundary
+      const texBase = base + 4096;
+      const texLen = 128 * 1024;
+      mem.fill(0, texBase, texBase + texLen);
+      const texSeen = new Set([u64(hash64(texBase, texLen, 0))]);
+      for (const off of [0, 1, 7, 15, 16, 31, 32, 48, 63, 64, 128, 1023, 32768, 65536, 98304, 131071]) {
+        mem[texBase + off] ^= 0x80;
+        const h = u64(hash64(texBase, texLen, 0));
+        assert.equal(texSeen.has(h), false, `128 KiB glyph edit collision at offset ${off}`);
+        texSeen.add(h);
+        mem[texBase + off] ^= 0x80;
+      }
+
+      reset_fallback_calls();
+      hash64(texBase, 1024, 128);
+      assert.equal(fallback_calls(), 0);
+      hash64(texBase, 1032, 128);
+      assert.equal(fallback_calls(), 1);
+      hash64(texBase, texLen, 0);
+      assert.equal(fallback_calls(), 1);
+    } finally {
+      assert.equal(dirname(resolve(work)), temporaryRoot);
+      rmSync(work, { recursive: true, force: true });
+    }
+  }
+);
