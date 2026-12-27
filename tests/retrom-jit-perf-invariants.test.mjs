@@ -25,14 +25,19 @@ test('retrom PPC WASM JIT perf overlay preserves safety invariants and stays str
     'utf8'
   );
 
-  // GPFifo bulk burst re-checks capability per iteration and respects HiWatermark & FIFO span.
+  // GPFifo bulk burst re-checks capability per iteration, checks wp >= cp_base, and guards overflow.
   assert.match(
     patch,
     /while \(pipe_count >= GATHER_PIPE_SIZE && command_processor\.CanBulkGatherPipeBurst\(\)\)/
   );
+  assert.match(patch, /wp < cp_base \|\| wp > cp_end \|\|/);
   assert.match(
     patch,
-    /chunk > fifo_span \|\| rwd \+ chunk > fifo_span \|\|\s*\n\+\s*\(fifo\.bFF_HiWatermarkInt\.load/
+    /rwd > fifo_span \|\| chunk > static_cast<size_t>\(fifo_span - rwd\) \|\|\s*\n\+\s*\(fifo\.bFF_HiWatermarkInt\.load/
+  );
+  assert.match(
+    patch,
+    /const u32 next_wp = \(burst_bytes > cp_end - wp\) \? cp_base : wp \+ burst_bytes;/
   );
 
   // Cross-block gather pipe flush before non-WASM MMIO / FP / interpreter transitions.
@@ -50,11 +55,28 @@ test('retrom PPC WASM JIT perf overlay preserves safety invariants and stays str
     /EmitStateLoadF64\(body, PsOffset\(layout, inst\.FC, scalar_lane\)\);\s*\n\+\s*EmitLocalSet\(body, 6\);/
   );
 
+  // mcrf (OPCD 19, SUBOP10 0) copies full 64-bit CR field directly (never falls into EmitCrLogical).
+  assert.match(
+    patch,
+    /case 0:  \/\/ mcrf\s*\n\+\s*EmitStateStoreU32Prefix\(body\);\s*\n\+\s*EmitStateLoadI64\(body, CrFieldOffset\(layout, inst\.CRFS\)\);\s*\n\+\s*EmitStateStoreI64Suffix\(body, CrFieldOffset\(layout, inst\.CRFD\)\);\s*\n\+\s*return true;/
+  );
+
+  // OSInterrupt inline cache resets across Init/Shutdown/ClearCache/policy reset and re-verifies guest bytes.
+  assert.match(patch, /void ResetOsInterruptCache\(\)/);
+  assert.match(patch, /DolphinWeb_GetWasmCacheResetGeneration\(\)/);
+  assert.match(patch, /GetOsInterruptInlineTarget\(u32 destination\)[\s\S]*?MatchOsInterruptFunctionAt\(destination\)/);
+
+  // Indexed paired-single quantized load/store (psq_lx/psq_stx/psq_lux/psq_stux).
+  assert.match(patch, /bool IsPairedQuantizedIndexedCandidate\(UGeckoInstruction inst\)/);
+  assert.match(patch, /void EmitPairedQuantizedIndexedFloatMemory\(/);
+
   // CFG region compiler scopes cyclic loops to SCC(0), promotes super-hot acyclic DAGs via
-  // Kahn topological sort with duplicate-edge guards, and gates cold acyclic short blocks.
+  // Kahn topological sort with duplicate-edge guards, guards perfmon_off against MMCR0/1 writes,
+  // and gates cold acyclic short blocks.
   assert.match(patch, /const bool root_on_cycle = \(on_cycle_mask & u64\{1\}\) != 0;/);
   assert.match(patch, /else if \(short_promoted \|\| prefix_count >= MIN_WASM_PREFIX_INSTRUCTIONS\)/);
   assert.match(patch, /raw_blocks\[i\]\.taken_idx != raw_blocks\[i\]\.fall_idx/);
+  assert.match(patch, /spr == SPR_MMCR0 \|\| spr == SPR_MMCR1/);
 
   // Extended CFG instruction safety: OPCD 19 bclr uses BO_2/BI_2/LK_3; lmw/stmw track RD/RS..31.
   assert.match(patch, /\(inst\.BO_2 & \(BO_DONT_CHECK_CONDITION \| BO_DONT_DECREMENT_FLAG\)\)/);
@@ -62,16 +84,19 @@ test('retrom PPC WASM JIT perf overlay preserves safety invariants and stays str
   assert.match(patch, /const u32 first_r = op\.inst\.OPCD == 46 \? op\.inst\.RD : op\.inst\.RS;/);
 
   // Direct-to-batch & 3-tier hot tables clear cleanly on Init() and ResetWasmBatches(), and
-  // consume-once raw_pc_targets verify 64-bit content hash before binding & erasing.
+  // consume-once raw_pc_targets + prebatch_raw_seen verify 64-bit content hash and bound size.
   assert.match(patch, /struct HotSlot/);
+  assert.match(patch, /struct PreBatchRawEntry/);
   assert.match(patch, /short_block_hot\.fill\(\{\}\);/);
   assert.match(patch, /super_hot_table\.fill\(\{\}\);/);
   assert.match(patch, /void CachedInterpreter::Init\(\)[\s\S]*?ResetWasmBatches\(true\);/);
-  assert.match(patch, /raw_pc_targets\.clear\(\);\s*\n\+\s*ClearPreBatch\(\);/);
+  assert.match(patch, /void ClearPreBatch\(\)[\s\S]*?raw_pc_targets\.clear\(\);/);
+  assert.match(patch, /if \(pool->raw_pc_targets\.size\(\) >= 8192\)/);
   assert.match(
     patch,
     /raw_hash = WasmTemplatePool::HashBytes64\(extracted_instructions\);[\s\S]*?it->second\.content_hash == raw_hash[\s\S]*?pool->raw_pc_targets\.erase\(it\);/
   );
+  assert.match(patch, /rit->second\.content_hash == raw_hash/);
 
   // Strictly generic: no GameCube title IDs in the perf patch.
   for (const gameId of ['GM8E01', 'GSAE01', 'PZLE01', 'GXXE01', 'GALE01', 'G4QE01']) {
@@ -88,5 +113,9 @@ test('candidate build script and quality workflow enforce deterministic patch or
     /LC_ALL=C find "\$root\/patches\/dolphin-wasm\/retrom" -maxdepth 1 -type f -name '\*\.patch' -print0 \| LC_ALL=C sort -z/
   );
   assert.match(buildScript, /tests\/retrom-jit-perf-invariants\.test\.mjs/);
+  assert.match(
+    buildScript,
+    /RETROM_REQUIRE_NATIVE_TESTS=1 "\$node_bin" --test "\$root\/tests\/retrom-jit-codegen-exec\.test\.mjs"/
+  );
   assert.match(workflow, /tests\/retrom-jit-perf-invariants\.test\.mjs/);
 });

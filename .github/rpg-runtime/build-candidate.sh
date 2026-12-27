@@ -75,6 +75,8 @@ if [[ -d "$root/patches/dolphin-wasm/retrom" ]]; then
   done < <(LC_ALL=C find "$root/patches/dolphin-wasm/retrom" -maxdepth 1 -type f -name '*.patch' -print0 | LC_ALL=C sort -z)
 fi
 
+RETROM_REQUIRE_NATIVE_TESTS=1 "$node_bin" --test "$root/tests/retrom-jit-codegen-exec.test.mjs"
+
 # Build the pinned Naga SPIR-V -> WGSL static library for wasm32-unknown-emscripten.
 naga_dir="$root/tools/naga-spirv-wgsl"
 (
