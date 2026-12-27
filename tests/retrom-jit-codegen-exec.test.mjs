@@ -18,6 +18,8 @@ const dolphinFmtDir = join(root, "vendor/dolphin/Externals/fmt/fmt/include");
 const ciSourcePath = join(dolphinCoreDir, "Core/PowerPC/CachedInterpreter/CachedInterpreter.cpp");
 const gpFifoPath = join(dolphinCoreDir, "Core/HW/GPFifo.cpp");
 const cpPath = join(dolphinCoreDir, "VideoCommon/CommandProcessor.cpp");
+const fifoPath = join(dolphinCoreDir, "VideoCommon/Fifo.cpp");
+const hashPath = join(dolphinCoreDir, "Common/Hash.cpp");
 
 const compilerCandidates = [
   process.env.CXX,
@@ -853,5 +855,313 @@ int main() {
 }
 `;
     compileAndRun("gpfifo_bounds_exec", driver);
+  }
+);
+
+test(
+  "actual CommandProcessor SetCpControlRegister + Fifo BlockingLoop sync prevents dual-core CPReadPointer clobber and CPReadWriteDistance underflow",
+  { skip: nativeSkip },
+  () => {
+    const cpSrc = readFileSync(cpPath, "utf8").replaceAll("\r\n", "\n");
+    const fifoSrc = readFileSync(fifoPath, "utf8").replaceAll("\r\n", "\n");
+
+    const setCpCtrlBody = between(
+      cpSrc,
+      "void CommandProcessorManager::SetCpControlRegister()\n{",
+      "\n  DEBUG_LOG_FMT(COMMANDPROCESSOR,"
+    );
+    const fifoWhileCond = between(
+      fifoSrc,
+      "          // check if we are able to run this buffer\n          while (",
+      "\n          {"
+    );
+    assert.match(fifoWhileCond, /fifo\.bFF_GPReadEnable\.load\(std::memory_order_acquire\)/);
+
+    const driver = String.raw`
+#include <atomic>
+#include <cassert>
+#include <chrono>
+#include <cstdint>
+#include <thread>
+
+#include "Common/BlockingLoop.h"
+#include "Common/CommonTypes.h"
+
+struct MockFifoData {
+  std::atomic<u32> CPBase{0x00140000u};
+  std::atomic<u32> CPEnd{0x0017ffe0u};
+  std::atomic<u32> CPReadPointer{0};
+  std::atomic<u32> SafeCPReadPointer{0};
+  std::atomic<u32> CPWritePointer{0};
+  std::atomic<u32> CPReadWriteDistance{0};
+  std::atomic<bool> bFF_GPReadEnable{false};
+  std::atomic<bool> bFF_BPInt{false};
+  std::atomic<bool> bFF_BPEnable{false};
+  std::atomic<bool> bFF_HiWatermarkInt{false};
+  std::atomic<bool> bFF_LoWatermarkInt{false};
+  std::atomic<bool> bFF_GPLinkEnable{false};
+};
+
+struct MockCtrlReg {
+  bool GPReadEnable = false;
+  bool BPInt = false;
+  bool BPEnable = false;
+  bool FifoOverflowIntEnable = false;
+  bool FifoUnderflowIntEnable = false;
+  bool GPLinkEnable = false;
+};
+
+struct MockFifoManager {
+  Common::BlockingLoop m_gpu_mainloop;
+  void SyncGPUForRegisterAccess() {}
+  void RunGpu() { m_gpu_mainloop.Wakeup(); }
+  void FlushGpu() { m_gpu_mainloop.Wait(); }
+};
+
+struct MockSystem {
+  MockFifoManager fifo_mgr;
+  bool IsDualCoreMode() const { return true; }
+  MockFifoManager& GetFifo() { return fifo_mgr; }
+};
+
+struct CommandProcessorManager {
+  MockSystem& m_system;
+  MockFifoData m_fifo;
+  MockCtrlReg m_cp_ctrl_reg;
+  void SetCpControlRegister();
+};
+
+${setCpCtrlBody}
+}
+
+int main() {
+  MockSystem sys;
+  CommandProcessorManager cp{sys, {}, {}};
+
+  std::atomic<bool> gpu_in_chunk{false};
+  std::atomic<u32> underflows{0};
+  std::atomic<u32> chunks_decoded{0};
+  std::atomic<u32> in_flight_catches{0};
+
+  // Start GPU thread with AllowSleep() cleared (busy-looping in STATE_DONE between bursts)
+  // to explicitly exercise BlockingLoop's hardest race window.
+  sys.fifo_mgr.m_gpu_mainloop.Prepare();
+  std::thread gpu_thread([&] {
+    sys.fifo_mgr.m_gpu_mainloop.Run([&] {
+      auto& fifo = cp.m_fifo;
+      while (fifo.bFF_GPReadEnable.load(std::memory_order_acquire) &&
+             fifo.CPReadWriteDistance.load(std::memory_order_relaxed)) {
+        u32 readPtr = fifo.CPReadPointer.load(std::memory_order_relaxed);
+        if (readPtr == fifo.CPEnd.load(std::memory_order_relaxed))
+          readPtr = fifo.CPBase.load(std::memory_order_relaxed);
+        else
+          readPtr += 32u;
+
+        // Simulate slow Naga SPIR-V -> WGSL shader compilation inside RunFifo().
+        gpu_in_chunk.store(true, std::memory_order_release);
+        std::this_thread::sleep_for(std::chrono::microseconds(600));
+        gpu_in_chunk.store(false, std::memory_order_release);
+
+        fifo.CPReadPointer.store(readPtr, std::memory_order_relaxed);
+        const u32 prev = fifo.CPReadWriteDistance.fetch_sub(32u, std::memory_order_seq_cst);
+        if (prev < 32u)
+          underflows.fetch_add(1, std::memory_order_relaxed);
+        fifo.SafeCPReadPointer.store(readPtr, std::memory_order_relaxed);
+        chunks_decoded.fetch_add(1, std::memory_order_relaxed);
+      }
+    });
+  });
+
+  // Exercise 25 FIFO disable + reprogram cycles while GPU is mid-chunk.
+  for (u32 cycle = 0; cycle < 25; ++cycle) {
+    const u32 old_rd = 0x0016b800u + (cycle * 32u);
+    cp.m_fifo.CPReadPointer.store(old_rd, std::memory_order_relaxed);
+    cp.m_fifo.SafeCPReadPointer.store(old_rd, std::memory_order_relaxed);
+    cp.m_fifo.CPWritePointer.store(old_rd + 0x2000u, std::memory_order_relaxed);
+    cp.m_fifo.CPReadWriteDistance.store(0x2000u, std::memory_order_relaxed);
+
+    cp.m_cp_ctrl_reg.GPReadEnable = true;
+    cp.SetCpControlRegister();
+    sys.fifo_mgr.RunGpu();
+
+    // Wait until GPU is actively mid-chunk (simulating shader-compile stall).
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(500);
+    while (!gpu_in_chunk.load(std::memory_order_acquire) &&
+           std::chrono::steady_clock::now() < deadline) {
+      std::this_thread::yield();
+    }
+    if (gpu_in_chunk.load(std::memory_order_acquire))
+      in_flight_catches.fetch_add(1, std::memory_order_relaxed);
+
+    // CPU disables GPReadEnable via actual CommandProcessorManager::SetCpControlRegister().
+    cp.m_cp_ctrl_reg.GPReadEnable = false;
+    cp.SetCpControlRegister();
+
+    // Immediately reprogram FIFO registers (as GXSetGPFifo does during Zelda intro->menu transition).
+    const u32 new_base = 0x0015d1c0u;
+    cp.m_fifo.CPReadPointer.store(new_base, std::memory_order_relaxed);
+    cp.m_fifo.SafeCPReadPointer.store(new_base, std::memory_order_relaxed);
+    cp.m_fifo.CPWritePointer.store(new_base + 32u, std::memory_order_relaxed);
+    cp.m_fifo.CPReadWriteDistance.store(32u, std::memory_order_relaxed);
+
+    // Wait longer than a GPU shader-compile chunk to catch any late stale writeback.
+    std::this_thread::sleep_for(std::chrono::microseconds(1200));
+
+    assert(cp.m_fifo.CPReadPointer.load(std::memory_order_relaxed) == new_base);
+    assert(cp.m_fifo.SafeCPReadPointer.load(std::memory_order_relaxed) == new_base);
+    assert(cp.m_fifo.CPReadWriteDistance.load(std::memory_order_relaxed) == 32u);
+    assert(underflows.load(std::memory_order_relaxed) == 0);
+  }
+
+  sys.fifo_mgr.m_gpu_mainloop.Stop();
+  gpu_thread.join();
+
+  assert(chunks_decoded.load(std::memory_order_relaxed) >= 25);
+  assert(in_flight_catches.load(std::memory_order_relaxed) >= 15);
+  assert(underflows.load(std::memory_order_relaxed) == 0);
+  return 0;
+}
+`;
+    compileAndRun("dualcore_fifo_sync_exec", driver, ["-pthread"]);
+  }
+);
+
+test(
+  "actual Common::GetHash64_WasmSimd128 full-hashes all bytes, catches glyph/position edits, handles all tails and unaligned inputs, and respects sampled fallback",
+  { skip: nativeSkip },
+  () => {
+    const hashSrc = readFileSync(hashPath, "utf8").replaceAll("\r\n", "\n");
+    const simdBody = between(
+      hashSrc,
+      "static inline u64 MixHash64Final(u64 k)",
+      "\n#endif\n\nusing TextureHashFunction"
+    );
+
+    const driver = String.raw`
+#include <array>
+#include <bit>
+#include <cassert>
+#include <cstdint>
+#include <cstring>
+#include <unordered_set>
+#include <vector>
+
+#include "Common/CommonTypes.h"
+
+// Exact portable C++20 shim for the WASM SIMD128 intrinsics used by GetHash64_WasmSimd128.
+struct v128_t {
+  std::array<u32, 4> u{};
+};
+static inline v128_t wasm_i32x4_splat(int32_t v) {
+  const u32 uv = static_cast<u32>(v);
+  return {{uv, uv, uv, uv}};
+}
+static inline v128_t wasm_i32x4_make(int32_t a, int32_t b, int32_t c, int32_t d) {
+  return {{static_cast<u32>(a), static_cast<u32>(b), static_cast<u32>(c), static_cast<u32>(d)}};
+}
+static inline v128_t wasm_v128_load(const void* ptr) {
+  v128_t out;
+  std::memcpy(out.u.data(), ptr, 16);
+  return out;
+}
+static inline v128_t wasm_v128_xor(v128_t a, v128_t b) {
+  return {{a.u[0] ^ b.u[0], a.u[1] ^ b.u[1], a.u[2] ^ b.u[2], a.u[3] ^ b.u[3]}};
+}
+static inline v128_t wasm_i32x4_mul(v128_t a, v128_t b) {
+  return {{a.u[0] * b.u[0], a.u[1] * b.u[1], a.u[2] * b.u[2], a.u[3] * b.u[3]}};
+}
+static inline v128_t wasm_u32x4_shr(v128_t a, u32 shift) {
+  const u32 s = shift & 31u;
+  return {{a.u[0] >> s, a.u[1] >> s, a.u[2] >> s, a.u[3] >> s}};
+}
+static inline u64 wasm_u64x2_extract_lane(v128_t a, int lane) {
+  const u64 lo = a.u[lane * 2 + 0];
+  const u64 hi = a.u[lane * 2 + 1];
+  return lo | (hi << 32);
+}
+
+static u32 s_murmur_fallback_calls = 0;
+static u64 GetMurmurHash3(const u8*, u32 len, u32 samples) {
+  ++s_murmur_fallback_calls;
+  return (static_cast<u64>(len) << 32) | samples;
+}
+
+${simdBody}
+
+int main() {
+  // 1) Empty buffer (including nullptr) must be deterministic and safe
+  const u64 h_empty_null = GetHash64_WasmSimd128(nullptr, 0, 0);
+  const u8 dummy = 0x5a;
+  const u64 h_empty_ptr = GetHash64_WasmSimd128(&dummy, 0, 0);
+  assert(h_empty_null == h_empty_ptr);
+
+  // 2) Every tail length 0..191 must be immune to surrounding sentinel bytes (no OOB reads)
+  for (u32 len = 1; len < 192; ++len) {
+    std::vector<u8> a(len + 32, 0xaa);
+    std::vector<u8> b(len + 32, 0x55);
+    for (u32 i = 0; i < len; ++i) {
+      const u8 val = static_cast<u8>((i * 37u + 13u) & 0xffu);
+      a[16 + i] = val;
+      b[16 + i] = val;
+    }
+    const u64 ha = GetHash64_WasmSimd128(a.data() + 16, len, 0);
+    const u64 hb = GetHash64_WasmSimd128(b.data() + 16, len, 0);
+    assert(ha == hb);
+
+    // Changing the very last byte must change the hash
+    b[16 + len - 1] ^= 0x01u;
+    assert(GetHash64_WasmSimd128(b.data() + 16, len, 0) != ha);
+  }
+
+  // 3) Unaligned pointers produce identical hashes
+  std::vector<u8> aligned_buf(512, 0);
+  for (u32 i = 0; i < 257; ++i) aligned_buf[i] = static_cast<u8>(i * 19u + 7u);
+  const u64 h_base_align = GetHash64_WasmSimd128(aligned_buf.data(), 257, 0);
+  for (u32 off = 1; off < 16; ++off) {
+    std::vector<u8> shifted(512, 0xcc);
+    std::memcpy(shifted.data() + off, aligned_buf.data(), 257);
+    assert(GetHash64_WasmSimd128(shifted.data() + off, 257, 0) == h_base_align);
+  }
+
+  // 4) Single-bit glyph edits anywhere in a 128 KiB dynamic text texture must all produce distinct hashes
+  std::vector<u8> tex(128 * 1024, 0x00);
+  const u64 h_zero = GetHash64_WasmSimd128(tex.data(), static_cast<u32>(tex.size()), 0);
+  std::unordered_set<u64> seen{h_zero};
+  const u32 probe_offsets[] = {0, 1, 7, 15, 16, 31, 32, 48, 63, 64, 128, 1023, 32768, 65536, 98304, 131071};
+  for (u32 off : probe_offsets) {
+    tex[off] ^= 0x80u;
+    const u64 h = GetHash64_WasmSimd128(tex.data(), static_cast<u32>(tex.size()), 0);
+    assert(seen.insert(h).second);
+    tex[off] ^= 0x80u;
+  }
+
+  // 5) Lane-swap and 64-byte block-swap sensitivity (non-commutative)
+  std::vector<u8> order_a(128, 0);
+  for (u32 i = 0; i < 64; ++i) order_a[i] = static_cast<u8>(i + 1);
+  for (u32 i = 64; i < 128; ++i) order_a[i] = static_cast<u8>(200 - i);
+  std::vector<u8> swap64(128, 0);
+  std::memcpy(swap64.data(), order_a.data() + 64, 64);
+  std::memcpy(swap64.data() + 64, order_a.data(), 64);
+  std::vector<u8> swap16 = order_a;
+  std::memcpy(swap16.data(), order_a.data() + 16, 16);
+  std::memcpy(swap16.data() + 16, order_a.data(), 16);
+  const u64 hoa = GetHash64_WasmSimd128(order_a.data(), 128, 0);
+  const u64 hs64 = GetHash64_WasmSimd128(swap64.data(), 128, 0);
+  const u64 hs16 = GetHash64_WasmSimd128(swap16.data(), 128, 0);
+  assert(hoa != hs64 && hoa != hs16 && hs64 != hs16);
+
+  // 6) Sampled fallback contract: samples > 0 skips to GetMurmurHash3 iff (len / 8) > samples
+  s_murmur_fallback_calls = 0;
+  (void)GetHash64_WasmSimd128(tex.data(), 1024, 128);  // 1024 / 8 == 128 -> full SIMD path
+  assert(s_murmur_fallback_calls == 0);
+  (void)GetHash64_WasmSimd128(tex.data(), 1032, 128);  // 1032 / 8 == 129 > 128 -> sampled fallback
+  assert(s_murmur_fallback_calls == 1);
+  (void)GetHash64_WasmSimd128(tex.data(), static_cast<u32>(tex.size()), 0);  // samples == 0 -> full SIMD path
+  assert(s_murmur_fallback_calls == 1);
+
+  return 0;
+}
+`;
+    compileAndRun("wasm_simd128_hash_exec", driver);
   }
 );

@@ -21,10 +21,10 @@ jobs:
       - uses: actions/checkout@v4
         with:
           fetch-depth: 0
-      - name: Install Ninja and CMake ${{ env.CMAKE_VERSION }}
+      - name: Install g++, Ninja, and CMake ${{ env.CMAKE_VERSION }}
         run: |
           sudo apt-get update -q
-          sudo apt-get install -y -q --no-install-recommends ninja-build
+          sudo apt-get install -y -q --no-install-recommends g++ ninja-build
           PIPX_BIN_DIR="$HOME/.local/bin" pipx install "cmake==$CMAKE_VERSION"
           echo "$HOME/.local/bin" >> "$GITHUB_PATH"
       - name: Restore Emscripten

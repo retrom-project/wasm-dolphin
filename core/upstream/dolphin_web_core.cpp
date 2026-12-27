@@ -630,6 +630,9 @@ void EnsureRuntime()
   Config::SetBase(Config::MAIN_AUDIO_MUTED, false);
   Config::SetBase(Config::GFX_HACK_SKIP_XFB_COPY_TO_RAM, s_video_backend == "OGL");
   Config::SetBase(Config::GFX_HACK_COPY_EFB_SCALED, false);
+  // Full-hash textures unconditionally (backed by WASM SIMD128 GetHash64) so
+  // reused dynamic UI/font buffers never collide under sparse sampling.
+  Config::SetBase(Config::GFX_SAFE_TEXTURE_CACHE_COLOR_SAMPLES, 0);
   // The page's screen frame (16:9 by default, 4:3 selectable) sets the display
   // shape, the same way the Software path already shows the raw XFB. With the
   // default Auto, the WebGPU presenter letterboxed a widescreen game into its

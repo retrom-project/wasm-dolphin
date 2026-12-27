@@ -3854,10 +3854,9 @@ function maybeEnablePpcWasmJit(coreFrame = api?.getFrame?.() ?? 0) {
   // emulator gets through the first few video frames stably before we
   // change its compilation behavior.
   const MINIMUM_PRE_JIT_FRAMES = 30;
-  const effectiveWarmup =
-    dolphinJitCachePreWarmed && coreFrame >= MINIMUM_PRE_JIT_FRAMES
-      ? MINIMUM_PRE_JIT_FRAMES
-      : ppcWasmJitWarmupFrames;
+  const effectiveWarmup = dolphinJitCachePreWarmed
+    ? Math.min(ppcWasmJitWarmupFrames, MINIMUM_PRE_JIT_FRAMES)
+    : ppcWasmJitWarmupFrames;
   if ((coreFrame >>> 0) < effectiveWarmup) {
     return;
   }
@@ -3892,7 +3891,7 @@ function maybeEnablePpcWasmJit(coreFrame = api?.getFrame?.() ?? 0) {
   // pre-cooldown (frame,time) pair can't compute a bogus low coreFps
   // across the cooldown gap on the first post-re-engage fuse check.
   ppcWasmJitFuseLastFrame = -1;
-  const reason = dolphinJitCachePreWarmed && effectiveWarmup === MINIMUM_PRE_JIT_FRAMES
+  const reason = dolphinJitCachePreWarmed && effectiveWarmup < ppcWasmJitWarmupFrames
     ? `pre-warmed cache hit, JIT engaged at frame ${coreFrame}`
     : `JIT enabled after ${coreFrame} stable video frames`;
   postStatus(`Experimental WASM ${reason}`);
@@ -6203,7 +6202,7 @@ async function reconcileJitCacheWithBuild(fingerprint) {
   if (loaded >= DOLPHIN_JIT_PREWARM_THRESHOLD) {
     dolphinJitCachePreWarmed = true;
     postStatus(
-      `jit-cache: pre-warmed with ${loaded} modules; JIT warmup gate will be skipped on this session`
+      `jit-cache: pre-warmed with ${loaded} modules; long JIT warmup gate will be capped`
     );
   }
   return loaded;

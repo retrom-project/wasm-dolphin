@@ -118,4 +118,63 @@ test('candidate build script and quality workflow enforce deterministic patch or
     /RETROM_REQUIRE_NATIVE_TESTS=1 "\$node_bin" --test "\$root\/tests\/retrom-jit-codegen-exec\.test\.mjs"/
   );
   assert.match(workflow, /tests\/retrom-jit-perf-invariants\.test\.mjs/);
+  assert.match(workflow, /apt-get install[^\n]*\sg\+\+\s+ninja-build\b/);
+});
+
+test('dual-core FIFO sync patch synchronizes GPReadEnable disable and register reprogramming generically', () => {
+  const patch = readFileSync(
+    join(root, 'patches/dolphin-wasm/retrom/0003-retrom-dualcore-fifo-sync.patch'),
+    'utf8'
+  );
+  assert.match(patch, /const bool disabling_gp_read =/);
+  assert.match(patch, /bFF_GPReadEnable\.store\(m_cp_ctrl_reg\.GPReadEnable, std::memory_order_release\)/);
+  assert.match(patch, /bFF_GPReadEnable\.load\(std::memory_order_acquire\)/);
+  assert.match(
+    patch,
+    /if \(disabling_gp_read\)\s*\n\+\s*\{[\s\S]*?if \(m_system\.IsDualCoreMode\(\)\)\s*\n\+\s*m_system\.GetFifo\(\)\.RunGpu\(\);\s*\n\+\s*m_system\.GetFifo\(\)\.FlushGpu\(\);/
+  );
+  assert.match(
+    patch,
+    /if \(!fifo_\.bFF_GPReadEnable\.load\(std::memory_order_acquire\)\)\s*\n\+\s*\{[\s\S]*?system_\.GetFifo\(\)\.RunGpu\(\);\s*\n\+\s*system_\.GetFifo\(\)\.FlushGpu\(\);[\s\S]*?WriteHigh\(fifo_\.CPReadWriteDistance/
+  );
+  assert.match(
+    patch,
+    /if \(!fifo_\.bFF_GPReadEnable\.load\(std::memory_order_acquire\)\)\s*\n\+\s*\{[\s\S]*?system_\.GetFifo\(\)\.RunGpu\(\);\s*\n\+\s*system_\.GetFifo\(\)\.FlushGpu\(\);[\s\S]*?WriteHigh\(fifo_\.CPReadPointer/
+  );
+  for (const gameId of ['GM8E01', 'GSAE01', 'PZLE01', 'GXXE01', 'GALE01', 'G4QE01']) {
+    assert.equal(patch.includes(gameId), false, `FIFO patch must not branch on game ID ${gameId}`);
+  }
+});
+
+test('WASM SIMD128 texture hash and global SafeTextureCacheColorSamples=0 stay strictly generic', () => {
+  const hashPatch = readFileSync(
+    join(root, 'patches/dolphin-wasm/retrom/0004-retrom-wasm-simd128-texture-hash.patch'),
+    'utf8'
+  );
+  const coreSrc = readFileSync(join(root, 'core/upstream/dolphin_web_core.cpp'), 'utf8');
+
+  assert.match(hashPatch, /#include <wasm_simd128\.h>/);
+  assert.match(hashPatch, /static u64 GetHash64_WasmSimd128\(const u8\* src, u32 len, u32 samples\)/);
+  assert.match(hashPatch, /if \(samples != 0 && \(len \/ 8\) > samples\)\s*\n\+\s*return GetMurmurHash3\(src, len, samples\);/);
+  assert.match(hashPatch, /wasm_v128_load\(p \+ 48\)/);
+  assert.match(hashPatch, /#if defined\(__wasm_simd128__\)\s*\n\+\s*s_texture_hash_func = &GetHash64_WasmSimd128;/);
+  assert.match(coreSrc, /Config::SetBase\(Config::GFX_SAFE_TEXTURE_CACHE_COLOR_SAMPLES, 0\);/);
+
+  for (const gameId of ['GM8E01', 'GSAE01', 'PZLE01', 'GXXE01', 'GALE01', 'G4QE01']) {
+    assert.equal(hashPatch.includes(gameId), false, `hash patch must not branch on game ID ${gameId}`);
+    assert.equal(coreSrc.includes(gameId), false, `dolphin_web_core.cpp must not branch on game ID ${gameId}`);
+  }
+});
+
+test('discio worker caps pre-warmed JIT warmup cleanly without raising shorter warmups', () => {
+  const workerSrc = readFileSync(join(root, 'src/upstream-discio-worker.js'), 'utf8');
+  assert.match(
+    workerSrc,
+    /const effectiveWarmup = dolphinJitCachePreWarmed\s*\?\s*Math\.min\(ppcWasmJitWarmupFrames, MINIMUM_PRE_JIT_FRAMES\)\s*:\s*ppcWasmJitWarmupFrames;/
+  );
+  assert.equal(
+    workerSrc.includes('JIT warmup gate will be skipped on this session'),
+    false,
+    'pre-warmed log message must accurately describe capping rather than skipping'
+  );
 });
