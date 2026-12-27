@@ -62,15 +62,17 @@ node_bin="${EMSDK_NODE:-$(command -v node)}"
 "$node_bin" --test "$root"/retrom/*.test.mjs
 python3 -B -m unittest discover -s "$root/.github/rpg-runtime" -p 'test_*.py'
 
-# Prepare pinned upstream Dolphin source + locked upstream patches + Retrom overlay patch.
+# Prepare pinned upstream Dolphin source + locked upstream patches + Retrom overlay patches.
 dolphin_dir="${DOLPHIN_SOURCE_DIR:-$root/vendor/dolphin}"
-retrom_patch="$root/patches/dolphin-wasm/retrom/0001-retrom-uncompressed-state-and-gc-sys.patch"
 if [[ ! -f "$dolphin_dir/CMakeLists.txt" ]]; then
   (cd "$root" && "$node_bin" tools/fetch-dolphin.mjs && "$node_bin" tools/patch-upstream-wasm.mjs)
 fi
-if ! git -C "$dolphin_dir" apply --reverse --check "$retrom_patch" >/dev/null 2>&1; then
-  git -C "$dolphin_dir" apply "$retrom_patch"
-fi
+for retrom_patch in "$root"/patches/dolphin-wasm/retrom/*.patch; do
+  [[ -f "$retrom_patch" ]] || continue
+  if ! git -C "$dolphin_dir" apply --reverse --check "$retrom_patch" >/dev/null 2>&1; then
+    git -C "$dolphin_dir" apply "$retrom_patch"
+  fi
+done
 
 # Build the pinned Naga SPIR-V -> WGSL static library for wasm32-unknown-emscripten.
 naga_dir="$root/tools/naga-spirv-wgsl"
