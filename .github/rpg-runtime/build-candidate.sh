@@ -59,7 +59,7 @@ export RUSTC="$rust_toolchain_bin/rustc"
 export CARGO="$rust_toolchain_bin/cargo"
 
 node_bin="${EMSDK_NODE:-$(command -v node)}"
-"$node_bin" --test "$root"/retrom/*.test.mjs
+"$node_bin" --test "$root"/retrom/*.test.mjs "$root/tests/retrom-jit-perf-invariants.test.mjs"
 python3 -B -m unittest discover -s "$root/.github/rpg-runtime" -p 'test_*.py'
 
 # Prepare pinned upstream Dolphin source + locked upstream patches + Retrom overlay patches.
@@ -67,12 +67,13 @@ dolphin_dir="${DOLPHIN_SOURCE_DIR:-$root/vendor/dolphin}"
 if [[ ! -f "$dolphin_dir/CMakeLists.txt" ]]; then
   (cd "$root" && "$node_bin" tools/fetch-dolphin.mjs && "$node_bin" tools/patch-upstream-wasm.mjs)
 fi
-for retrom_patch in "$root"/patches/dolphin-wasm/retrom/*.patch; do
-  [[ -f "$retrom_patch" ]] || continue
-  if ! git -C "$dolphin_dir" apply --reverse --check "$retrom_patch" >/dev/null 2>&1; then
-    git -C "$dolphin_dir" apply "$retrom_patch"
-  fi
-done
+if [[ -d "$root/patches/dolphin-wasm/retrom" ]]; then
+  while IFS= read -r -d '' retrom_patch; do
+    if ! git -C "$dolphin_dir" apply --reverse --check "$retrom_patch" >/dev/null 2>&1; then
+      git -C "$dolphin_dir" apply "$retrom_patch"
+    fi
+  done < <(LC_ALL=C find "$root/patches/dolphin-wasm/retrom" -maxdepth 1 -type f -name '*.patch' -print0 | LC_ALL=C sort -z)
+fi
 
 # Build the pinned Naga SPIR-V -> WGSL static library for wasm32-unknown-emscripten.
 naga_dir="$root/tools/naga-spirv-wgsl"

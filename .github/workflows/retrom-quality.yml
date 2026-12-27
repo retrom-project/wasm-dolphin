@@ -48,7 +48,7 @@ jobs:
       - name: Run Retrom metadata and bridge unit tests
         run: |
           source ~/emsdk/emsdk_env.sh >/dev/null
-          "$EMSDK_NODE" --test retrom/*.test.mjs
+          "$EMSDK_NODE" --test retrom/*.test.mjs tests/retrom-jit-perf-invariants.test.mjs
           python3 -B -m unittest discover -s .github/rpg-runtime -p 'test_*.py'
       - name: Build candidate assets
         run: |
