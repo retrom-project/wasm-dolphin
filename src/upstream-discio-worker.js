@@ -5911,52 +5911,98 @@ async function loadDolphinJitCacheFromIdb(db) {
   }
   return loaded;
 }
-async function writeDolphinJitEntryToIdb(hash, bytes) {
+const DOLPHIN_JIT_IDB_WRITE_BATCH_MAX = 256;
+const DOLPHIN_JIT_IDB_WRITE_FLUSH_MS = 150;
+let dolphinJitIdbWriteQueue = [];
+let dolphinJitIdbFlushTimer = null;
+let dolphinJitIdbFlushInFlight = false;
+
+function scheduleDolphinJitIdbFlush(immediate = false) {
+  if (!dolphinJitIdb || dolphinJitIdbWriteQueue.length === 0) return;
+  if (immediate || dolphinJitIdbWriteQueue.length >= DOLPHIN_JIT_IDB_WRITE_BATCH_MAX) {
+    if (dolphinJitIdbFlushTimer !== null) {
+      clearTimeout(dolphinJitIdbFlushTimer);
+      dolphinJitIdbFlushTimer = null;
+    }
+    flushDolphinJitIdbWriteQueue();
+    return;
+  }
+  if (dolphinJitIdbFlushTimer === null) {
+    dolphinJitIdbFlushTimer = setTimeout(() => {
+      dolphinJitIdbFlushTimer = null;
+      flushDolphinJitIdbWriteQueue();
+    }, DOLPHIN_JIT_IDB_WRITE_FLUSH_MS);
+  }
+}
+
+function flushDolphinJitIdbWriteQueue() {
+  if (!dolphinJitIdb || dolphinJitIdbFlushInFlight || dolphinJitIdbWriteQueue.length === 0) return;
+  const batch = dolphinJitIdbWriteQueue.splice(0, DOLPHIN_JIT_IDB_WRITE_BATCH_MAX);
+  dolphinJitIdbFlushInFlight = true;
+  try {
+    const tx = dolphinJitIdb.transaction(DOLPHIN_JIT_IDB_STORE, "readwrite");
+    const store = tx.objectStore(DOLPHIN_JIT_IDB_STORE);
+    let settled = false;
+    const finish = (ok, errMsg) => {
+      if (settled) return;
+      settled = true;
+      dolphinJitIdbFlushInFlight = false;
+      dolphinJitIdbWritesPending = Math.max(0, dolphinJitIdbWritesPending - batch.length);
+      if (ok) {
+        const prev = dolphinJitIdbWriteCount;
+        dolphinJitIdbWriteCount += batch.length;
+        if (
+          (prev < 100 && dolphinJitIdbWriteCount >= 100) ||
+          Math.floor(prev / 500) !== Math.floor(dolphinJitIdbWriteCount / 500)
+        ) {
+          postStatus(
+            `jit-cache: IDB writes=${dolphinJitIdbWriteCount} pending=${dolphinJitIdbWritesPending}`
+          );
+        }
+      } else if (!self._dolphinJitIdbWriteErrLogged) {
+        self._dolphinJitIdbWriteErrLogged = true;
+        postStatus(`jit-cache: IDB write error: ${errMsg || "unknown"}`);
+      }
+      if (dolphinJitIdbWriteQueue.length > 0) {
+        scheduleDolphinJitIdbFlush(dolphinJitIdbWriteQueue.length >= DOLPHIN_JIT_IDB_WRITE_BATCH_MAX);
+      }
+    };
+    tx.oncomplete = () => finish(true);
+    tx.onabort = () => {
+      if (!self._dolphinJitIdbTxAbortLogged) {
+        self._dolphinJitIdbTxAbortLogged = true;
+        postStatus(`jit-cache: IDB tx abort: ${tx.error?.message || "unknown"}`);
+      }
+      finish(false, tx.error?.message || "aborted");
+    };
+    tx.onerror = () => finish(false, tx.error?.message || "unknown");
+    for (let i = 0; i < batch.length; i += 1) {
+      store.put(batch[i].buf, batch[i].hash);
+    }
+  } catch (err) {
+    dolphinJitIdbFlushInFlight = false;
+    dolphinJitIdbWritesPending = Math.max(0, dolphinJitIdbWritesPending - batch.length);
+    if (!self._dolphinJitIdbWriteErrLogged) {
+      self._dolphinJitIdbWriteErrLogged = true;
+      postStatus(`jit-cache: IDB write threw: ${err?.message || err}`);
+    }
+  }
+}
+
+async function writeDolphinJitEntryToIdb(hash, bytes, preVerified = false) {
   if (!dolphinJitIdb) return;
   const buf = bytes instanceof ArrayBuffer ? new Uint8Array(bytes) : bytes;
-  if (!(buf instanceof Uint8Array) || !(await verifyCanonicalWasmBlockKey(String(hash), buf))) {
+  if (!(buf instanceof Uint8Array)) return;
+  if (!preVerified && !(await verifyCanonicalWasmBlockKey(String(hash), buf))) {
     if (!self._dolphinJitIdbIdentityErrLogged) {
       self._dolphinJitIdbIdentityErrLogged = true;
       postStatus("jit-cache: rejected IDB write with mismatched block identity");
     }
     return;
   }
-  try {
-    const tx = dolphinJitIdb.transaction(DOLPHIN_JIT_IDB_STORE, "readwrite");
-    tx.onabort = () => {
-      if (!self._dolphinJitIdbTxAbortLogged) {
-        self._dolphinJitIdbTxAbortLogged = true;
-        postStatus(`jit-cache: IDB tx abort: ${tx.error?.message || "unknown"}`);
-      }
-    };
-    const store = tx.objectStore(DOLPHIN_JIT_IDB_STORE);
-    dolphinJitIdbWritesPending += 1;
-    const req = store.put(buf, hash);
-    req.onsuccess = () => {
-      dolphinJitIdbWritesPending -= 1;
-      dolphinJitIdbWriteCount += 1;
-      if (
-        dolphinJitIdbWriteCount === 100 ||
-        dolphinJitIdbWriteCount % 500 === 0
-      ) {
-        postStatus(
-          `jit-cache: IDB writes=${dolphinJitIdbWriteCount} pending=${dolphinJitIdbWritesPending}`
-        );
-      }
-    };
-    req.onerror = () => {
-      dolphinJitIdbWritesPending -= 1;
-      if (!self._dolphinJitIdbWriteErrLogged) {
-        self._dolphinJitIdbWriteErrLogged = true;
-        postStatus(`jit-cache: IDB write error: ${req.error?.message || "unknown"}`);
-      }
-    };
-  } catch (err) {
-    if (!self._dolphinJitIdbWriteErrLogged) {
-      self._dolphinJitIdbWriteErrLogged = true;
-      postStatus(`jit-cache: IDB write threw: ${err?.message || err}`);
-    }
-  }
+  dolphinJitIdbWritesPending += 1;
+  dolphinJitIdbWriteQueue.push({ hash, buf });
+  scheduleDolphinJitIdbFlush(false);
 }
 async function fetchWasmAndFingerprint(
   coreUrlValue,
@@ -6114,6 +6160,12 @@ async function reconcileJitCacheWithBuild(fingerprint) {
     currentFingerprint: fingerprint
   });
   if (identity.reset) {
+    if (dolphinJitIdbFlushTimer !== null) {
+      clearTimeout(dolphinJitIdbFlushTimer);
+      dolphinJitIdbFlushTimer = null;
+    }
+    dolphinJitIdbWriteQueue.length = 0;
+    dolphinJitIdbWritesPending = 0;
     await clearDolphinJitModulesStore(dolphinJitIdb);
     dolphinJitCacheMap.clear();
     dolphinJitPrebuiltOverflow = null;
@@ -6179,24 +6231,25 @@ async function handleDolphinJitNewCompile(event) {
   // the compile lands, persist to IndexedDB so subsequent boots can
   // pre-warm without recompiling.
   dolphinJitCacheMap.set(key, null);
-  // Persist bytes synchronously (fire-and-forget IDB put). Storage format
-  // is raw wasm bytes; we recompile at boot. WebAssembly.Module storage in
-  // IDB proved unreliable empirically (put().oncomplete fires but
-  // req.onsuccess never does, and the data doesn't survive). Bytes are
-  // boring TypedArrays and clone reliably.
-  void writeDolphinJitEntryToIdb(key, bytes);
-  dolphinJitCompilePending += 1;
-  WebAssembly.compile(bytes).then((mod) => {
-    dolphinJitCacheMap.set(key, mod);
-  }).catch((err) => {
-    dolphinJitCacheMap.delete(key);
-    if (!self._dolphinJitNewCompileErrLogged) {
-      self._dolphinJitNewCompileErrLogged = true;
-      postStatus(`jit-cache: async compile-on-discio failed: ${err?.message || err}`);
-    }
-  }).finally(() => {
-    dolphinJitCompilePending -= 1;
-  });
+  // Persist bytes via batched IDB writes (already verified above). Storage
+  // format is raw wasm bytes; we recompile at boot.
+  void writeDolphinJitEntryToIdb(key, bytes, true);
+  if (typeof WebAssembly !== "undefined" && data.module instanceof WebAssembly.Module) {
+    dolphinJitCacheMap.set(key, data.module);
+  } else {
+    dolphinJitCompilePending += 1;
+    WebAssembly.compile(bytes).then((mod) => {
+      dolphinJitCacheMap.set(key, mod);
+    }).catch((err) => {
+      dolphinJitCacheMap.delete(key);
+      if (!self._dolphinJitNewCompileErrLogged) {
+        self._dolphinJitNewCompileErrLogged = true;
+        postStatus(`jit-cache: async compile-on-discio failed: ${err?.message || err}`);
+      }
+    }).finally(() => {
+      dolphinJitCompilePending -= 1;
+    });
+  }
   if (
     dolphinJitNewCompileCount === 1 ||
     dolphinJitNewCompileCount === 10 ||
@@ -10123,18 +10176,12 @@ const webGpuCausalStats = {
   errorCount: 0
 };
 
-function scheduleDetachedWgpuBitmap(queue) {
+function scheduleDetachedWgpuBitmap(_queue) {
   if (!wgpuDetachedPresenter || !detachedWgpuCanvas ||
       typeof detachedWgpuCanvas.transferToImageBitmap !== "function") {
     return;
   }
-  if (wgpuDetachedBitmapPending) {
-    webGpuCausalStats.detachedBitmapCoalescedCount += 1;
-    return;
-  }
-  wgpuDetachedBitmapPending = true;
-  queue.onSubmittedWorkDone().then(() => {
-    if (!wgpuDetachedPresenter || !detachedWgpuCanvas) return;
+  try {
     const bitmap = detachedWgpuCanvas.transferToImageBitmap();
     self.postMessage({
       type: "detachedWgpuFrame",
@@ -10149,12 +10196,10 @@ function scheduleDetachedWgpuBitmap(queue) {
         `(${detachedWgpuCanvas.width}x${detachedWgpuCanvas.height})`
       );
     }
-  }).catch((error) => {
+  } catch (error) {
     webGpuCausalStats.detachedBitmapErrorCount += 1;
     recordRendererError("detached-wgpu-frame", error?.message || error);
-  }).finally(() => {
-    wgpuDetachedBitmapPending = false;
-  });
+  }
 }
 
 function updateWgpuBacklogState(backlog, sampledAt) {

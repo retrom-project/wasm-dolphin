@@ -32,6 +32,9 @@ const LEGACY_AUDIO_PUMP_MS = 15;
 const LEGACY_AUDIO_TARGET_LEAD_S = 0.12;
 const LEGACY_AUDIO_START_LEAD_S = 0.05;
 const LEGACY_AUDIO_CHUNK_FRAMES = 1024;
+// Match upstream core-host defaults: keep unverified blockmerge (bit 17) and
+// shortprefix (bit 21) disabled while keeping regalloc and smearcompile enabled.
+const DEFAULT_CACHED_INTERPRETER_DISABLE_MASK = (1 << 17) | (1 << 21);
 
 export function computeSurfaceSize(
   viewportWidth,
@@ -440,9 +443,11 @@ export async function createRetromDolphin(options) {
       videoBackend: useWebGpu ? 'WebGPU-Real' : 'Software Renderer',
       cpuThread: useWebGpu,
       cpuCore: 'cached',
+      cachedInterpreterDisableMask: DEFAULT_CACHED_INTERPRETER_DISABLE_MASK,
       ppcWasmJit: true,
+      ppcWasmJitForce: useWebGpu,
       ppcWasmJitTier: 'mixed',
-      ppcWasmJitWarmupFrames: useWebGpu ? 60 : 300,
+      ppcWasmJitWarmupFrames: useWebGpu ? 8 : 300,
       cpuOverclock: 1,
       emulationSpeed: 1,
       presentationScale: 1,
