@@ -38,10 +38,10 @@ jobs:
           git fetch --no-tags origin retrom/ga907b37f3b9d
           git merge-base --is-ancestor "$GITHUB_SHA" FETCH_HEAD
           git merge-base --is-ancestor a907b37f3b9d9d81df68fa676adf6dc95035a1e3 "$GITHUB_SHA"
-      - name: Install Ninja and CMake ${{ env.CMAKE_VERSION }}
+      - name: Install g++, Ninja, and CMake ${{ env.CMAKE_VERSION }}
         run: |
           sudo apt-get update -q
-          sudo apt-get install -y -q --no-install-recommends ninja-build
+          sudo apt-get install -y -q --no-install-recommends g++ ninja-build
           PIPX_BIN_DIR="$HOME/.local/bin" pipx install "cmake==$CMAKE_VERSION"
           echo "$HOME/.local/bin" >> "$GITHUB_PATH"
       - name: Restore Emscripten
@@ -65,7 +65,7 @@ jobs:
       - name: Run release metadata and bridge unit tests
         run: |
           source ~/emsdk/emsdk_env.sh >/dev/null
-          "$EMSDK_NODE" --test retrom/*.test.mjs
+          "$EMSDK_NODE" --test retrom/*.test.mjs tests/retrom-jit-perf-invariants.test.mjs
           python3 -B -m unittest discover -s .github/rpg-runtime -p 'test_*.py'
       - name: Build release assets
         run: |
