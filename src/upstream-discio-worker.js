@@ -5916,6 +5916,7 @@ const DOLPHIN_JIT_IDB_WRITE_FLUSH_MS = 150;
 let dolphinJitIdbWriteQueue = [];
 let dolphinJitIdbFlushTimer = null;
 let dolphinJitIdbFlushInFlight = false;
+let dolphinJitIdbGeneration = 0;
 
 function scheduleDolphinJitIdbFlush(immediate = false) {
   if (!dolphinJitIdb || dolphinJitIdbWriteQueue.length === 0) return;
@@ -5938,6 +5939,7 @@ function scheduleDolphinJitIdbFlush(immediate = false) {
 function flushDolphinJitIdbWriteQueue() {
   if (!dolphinJitIdb || dolphinJitIdbFlushInFlight || dolphinJitIdbWriteQueue.length === 0) return;
   const batch = dolphinJitIdbWriteQueue.splice(0, DOLPHIN_JIT_IDB_WRITE_BATCH_MAX);
+  const gen = dolphinJitIdbGeneration;
   dolphinJitIdbFlushInFlight = true;
   try {
     const tx = dolphinJitIdb.transaction(DOLPHIN_JIT_IDB_STORE, "readwrite");
@@ -5947,6 +5949,14 @@ function flushDolphinJitIdbWriteQueue() {
       if (settled) return;
       settled = true;
       dolphinJitIdbFlushInFlight = false;
+      if (gen !== dolphinJitIdbGeneration) {
+        if (dolphinJitIdbWriteQueue.length > 0) {
+          scheduleDolphinJitIdbFlush(
+            dolphinJitIdbWriteQueue.length >= DOLPHIN_JIT_IDB_WRITE_BATCH_MAX
+          );
+        }
+        return;
+      }
       dolphinJitIdbWritesPending = Math.max(0, dolphinJitIdbWritesPending - batch.length);
       if (ok) {
         const prev = dolphinJitIdbWriteCount;
@@ -6160,6 +6170,7 @@ async function reconcileJitCacheWithBuild(fingerprint) {
     currentFingerprint: fingerprint
   });
   if (identity.reset) {
+    dolphinJitIdbGeneration += 1;
     if (dolphinJitIdbFlushTimer !== null) {
       clearTimeout(dolphinJitIdbFlushTimer);
       dolphinJitIdbFlushTimer = null;
