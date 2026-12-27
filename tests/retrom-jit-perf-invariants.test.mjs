@@ -121,26 +121,20 @@ test('candidate build script and quality workflow enforce deterministic patch or
   assert.match(workflow, /apt-get install[^\n]*\sg\+\+\s+ninja-build\b/);
 });
 
-test('dual-core FIFO sync patch synchronizes GPReadEnable disable and register reprogramming generically', () => {
+test('dual-core FIFO sync patch synchronizes GPReadEnable disable cleanly with seq_cst ordering', () => {
   const patch = readFileSync(
     join(root, 'patches/dolphin-wasm/retrom/0003-retrom-dualcore-fifo-sync.patch'),
     'utf8'
   );
   assert.match(patch, /const bool disabling_gp_read =/);
-  assert.match(patch, /bFF_GPReadEnable\.store\(m_cp_ctrl_reg\.GPReadEnable, std::memory_order_release\)/);
-  assert.match(patch, /bFF_GPReadEnable\.load\(std::memory_order_acquire\)/);
+  assert.match(patch, /bFF_GPReadEnable\.store\(m_cp_ctrl_reg\.GPReadEnable, std::memory_order_seq_cst\)/);
+  assert.match(patch, /bFF_GPReadEnable\.load\(std::memory_order_seq_cst\)/);
   assert.match(
     patch,
-    /if \(disabling_gp_read\)\s*\n\+\s*\{[\s\S]*?if \(m_system\.IsDualCoreMode\(\)\)\s*\n\+\s*m_system\.GetFifo\(\)\.RunGpu\(\);\s*\n\+\s*m_system\.GetFifo\(\)\.FlushGpu\(\);/
+    /if \(disabling_gp_read && m_system\.IsDualCoreMode\(\) &&\s*\n\+\s*!m_system\.GetFifo\(\)\.UseDeterministicGPUThread\(\)\)\s*\n\+\s*\{[\s\S]*?m_system\.GetFifo\(\)\.RunGpu\(\);\s*\n\+\s*m_system\.GetFifo\(\)\.FlushGpu\(\);/
   );
-  assert.match(
-    patch,
-    /if \(!fifo_\.bFF_GPReadEnable\.load\(std::memory_order_acquire\)\)\s*\n\+\s*\{[\s\S]*?system_\.GetFifo\(\)\.RunGpu\(\);\s*\n\+\s*system_\.GetFifo\(\)\.FlushGpu\(\);[\s\S]*?WriteHigh\(fifo_\.CPReadWriteDistance/
-  );
-  assert.match(
-    patch,
-    /if \(!fifo_\.bFF_GPReadEnable\.load\(std::memory_order_acquire\)\)\s*\n\+\s*\{[\s\S]*?system_\.GetFifo\(\)\.RunGpu\(\);\s*\n\+\s*system_\.GetFifo\(\)\.FlushGpu\(\);[\s\S]*?WriteHigh\(fifo_\.CPReadPointer/
-  );
+  assert.match(patch, /if \(cp\.m_cp_ctrl_reg\.GPReadEnable\)\s*\n\+\s*system_\.GetFifo\(\)\.RunGpu\(\);/);
+  assert.match(patch, /if \(fifo_\.bFF_GPReadEnable\.load\(std::memory_order_relaxed\)\)\s*\n\+\s*system_\.GetFifo\(\)\.RunGpu\(\);/);
   for (const gameId of ['GM8E01', 'GSAE01', 'PZLE01', 'GXXE01', 'GALE01', 'G4QE01']) {
     assert.equal(patch.includes(gameId), false, `FIFO patch must not branch on game ID ${gameId}`);
   }

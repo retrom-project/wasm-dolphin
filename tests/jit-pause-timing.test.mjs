@@ -247,3 +247,38 @@ test("failed pause requests preserve guard operation", async () => {
     assert.deepEqual(h.modes, [0]);
   }
 });
+
+test("pre-warmed JIT cache caps long warmups at 30 frames without raising shorter warmups", () => {
+  // Retrom WebGPU uses 8-frame warmup: pre-warmed cache must NOT raise it to 30.
+  const shortWarm = createHarness();
+  shortWarm.context.ppcWasmJitActive = false;
+  shortWarm.context.dolphinJitCachePreWarmed = true;
+  shortWarm.context.ppcWasmJitWarmupFrames = 8;
+  shortWarm.context.maybeEnablePpcWasmJit(7);
+  assert.deepEqual(shortWarm.modes, []);
+  shortWarm.context.maybeEnablePpcWasmJit(8);
+  assert.deepEqual(shortWarm.modes, [1]);
+  assert.match(shortWarm.statuses[0], /JIT enabled after 8 stable video frames/);
+
+  // Long warmup (60 frames) with pre-warmed cache caps at 30 frames.
+  const longWarm = createHarness();
+  longWarm.context.ppcWasmJitActive = false;
+  longWarm.context.dolphinJitCachePreWarmed = true;
+  longWarm.context.ppcWasmJitWarmupFrames = 60;
+  longWarm.context.maybeEnablePpcWasmJit(29);
+  assert.deepEqual(longWarm.modes, []);
+  longWarm.context.maybeEnablePpcWasmJit(30);
+  assert.deepEqual(longWarm.modes, [1]);
+  assert.match(longWarm.statuses[0], /pre-warmed cache hit, JIT engaged at frame 30/);
+
+  // Cold cache (not pre-warmed) honors full 60-frame warmup.
+  const coldWarm = createHarness();
+  coldWarm.context.ppcWasmJitActive = false;
+  coldWarm.context.dolphinJitCachePreWarmed = false;
+  coldWarm.context.ppcWasmJitWarmupFrames = 60;
+  coldWarm.context.maybeEnablePpcWasmJit(30);
+  assert.deepEqual(coldWarm.modes, []);
+  coldWarm.context.maybeEnablePpcWasmJit(60);
+  assert.deepEqual(coldWarm.modes, [1]);
+  assert.match(coldWarm.statuses[0], /JIT enabled after 60 stable video frames/);
+});

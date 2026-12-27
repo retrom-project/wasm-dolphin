@@ -10,44 +10,40 @@ compilation while the CPU reprogrammed FIFO registers, the GPU thread later
 overwrote CPReadPointer with its stale local readPtr and subtracted 32 from
 CPReadWriteDistance, wedging the FIFO permanently.
 
-Publish bFF_GPReadEnable with release/acquire ordering and wake+flush the GPU
-BlockingLoop on GPReadEnable 1->0 transitions (and before reprogramming
-FIFO_READ_POINTER_HI / FIFO_RW_DISTANCE_HI while GPReadEnable is disabled).
+Publish and observe bFF_GPReadEnable with seq_cst ordering so it participates
+in the same total order as BlockingLoop::m_running_state (including Wakeup()'s
+load-only STATE_NEED_EXECUTION fast path on weakly-ordered architectures), wake
+and flush the non-deterministic dual-core GPU BlockingLoop once on GPReadEnable
+1->0 transitions, and skip redundant RunGpu() wakeups while GPReadEnable is off.
 ---
- Source/Core/VideoCommon/CommandProcessor.cpp | 29 ++++++++++++++++++--
+ Source/Core/VideoCommon/CommandProcessor.cpp | 26 ++++++++++++++++++++--
  Source/Core/VideoCommon/Fifo.cpp             |  2 +-
- 2 files changed, 28 insertions(+), 3 deletions(-)
+ 2 files changed, 23 insertions(+), 5 deletions(-)
 
 diff --git a/Source/Core/VideoCommon/CommandProcessor.cpp b/Source/Core/VideoCommon/CommandProcessor.cpp
 --- a/Source/Core/VideoCommon/CommandProcessor.cpp
 +++ b/Source/Core/VideoCommon/CommandProcessor.cpp
-@@ -298,6 +298,12 @@
-                  MMIO::ComplexWrite<u16>([WMASK_HI_RESTRICT](Core::System& system_, u32, u16 val) {
+@@ -211,7 +211,8 @@
+                    UCPCtrlReg tmp(val & 0x3F);
+                    cp.m_cp_ctrl_reg.Hex = tmp.Hex;
+                    cp.SetCpControlRegister();
+-                   system_.GetFifo().RunGpu();
++                   if (cp.m_cp_ctrl_reg.GPReadEnable)
++                     system_.GetFifo().RunGpu();
+                  }));
+ 
+   mmio->Register(base | CLEAR_REGISTER, MMIO::Constant<u16>(0),
+@@ -299,7 +300,8 @@
                     auto& fifo_ = system_.GetCommandProcessor().GetFifo();
                     system_.GetFifo().SyncGPUForRegisterAccess();
-+                   if (!fifo_.bFF_GPReadEnable.load(std::memory_order_acquire))
-+                   {
-+                     if (system_.IsDualCoreMode())
-+                       system_.GetFifo().RunGpu();
-+                     system_.GetFifo().FlushGpu();
-+                   }
                     WriteHigh(fifo_.CPReadWriteDistance, val & WMASK_HI_RESTRICT);
-                    system_.GetFifo().RunGpu();
+-                   system_.GetFifo().RunGpu();
++                   if (fifo_.bFF_GPReadEnable.load(std::memory_order_relaxed))
++                     system_.GetFifo().RunGpu();
                   }));
-@@ -321,6 +327,12 @@
-         MMIO::ComplexWrite<u16>([WMASK_HI_RESTRICT](Core::System& system_, u32, u16 val) {
-           auto& fifo_ = system_.GetCommandProcessor().GetFifo();
-           system_.GetFifo().SyncGPUForRegisterAccess();
-+          if (!fifo_.bFF_GPReadEnable.load(std::memory_order_acquire))
-+          {
-+            if (system_.IsDualCoreMode())
-+              system_.GetFifo().RunGpu();
-+            system_.GetFifo().FlushGpu();
-+          }
-           WriteHigh(fifo_.CPReadPointer, val & WMASK_HI_RESTRICT);
-           fifo_.SafeCPReadPointer.store(fifo_.CPReadPointer.load(std::memory_order_relaxed),
-                                         std::memory_order_relaxed);
-@@ -633,16 +645,28 @@
+ 
+   mmio->Register(
+@@ -633,16 +635,32 @@
  void CommandProcessorManager::SetCpControlRegister()
  {
    // Just before disabling reads, give the GPU a chance to catch up.
@@ -59,20 +55,24 @@ diff --git a/Source/Core/VideoCommon/CommandProcessor.cpp b/Source/Core/VideoCom
      m_system.GetFifo().SyncGPUForRegisterAccess();
    }
 -  m_fifo.bFF_GPReadEnable.store(m_cp_ctrl_reg.GPReadEnable, std::memory_order_relaxed);
-+  m_fifo.bFF_GPReadEnable.store(m_cp_ctrl_reg.GPReadEnable, std::memory_order_release);
++  // Publish GPReadEnable with seq_cst so it participates in the same total
++  // order as BlockingLoop::m_running_state (including Wakeup()'s load-only
++  // STATE_NEED_EXECUTION fast path on weakly-ordered architectures).
++  m_fifo.bFF_GPReadEnable.store(m_cp_ctrl_reg.GPReadEnable, std::memory_order_seq_cst);
    m_fifo.bFF_BPInt.store(m_cp_ctrl_reg.BPInt, std::memory_order_relaxed);
    m_fifo.bFF_BPEnable.store(m_cp_ctrl_reg.BPEnable, std::memory_order_relaxed);
    m_fifo.bFF_HiWatermarkInt.store(m_cp_ctrl_reg.FifoOverflowIntEnable, std::memory_order_relaxed);
    m_fifo.bFF_LoWatermarkInt.store(m_cp_ctrl_reg.FifoUnderflowIntEnable, std::memory_order_relaxed);
    m_fifo.bFF_GPLinkEnable.store(m_cp_ctrl_reg.GPLinkEnable, std::memory_order_relaxed);
-+  if (disabling_gp_read)
++  if (disabling_gp_read && m_system.IsDualCoreMode() &&
++      !m_system.GetFifo().UseDeterministicGPUThread())
 +  {
-+    // In dual-core mode, wake and flush the GPU BlockingLoop so any in-flight
-+    // RunGpuLoop chunk (including while busy-looping in STATE_DONE) observes
-+    // bFF_GPReadEnable == 0 and completes its CPReadPointer / CPReadWriteDistance
-+    // writeback before the CPU reprograms FIFO registers.
-+    if (m_system.IsDualCoreMode())
-+      m_system.GetFifo().RunGpu();
++    // Wake and flush the GPU BlockingLoop so any in-flight RunGpuLoop chunk
++    // (including while busy-looping in STATE_DONE or active in
++    // STATE_NEED_EXECUTION) observes bFF_GPReadEnable == 0 and completes its
++    // CPReadPointer / CPReadWriteDistance writeback before FIFO registers
++    // are reprogrammed.
++    m_system.GetFifo().RunGpu();
 +    m_system.GetFifo().FlushGpu();
 +  }
  
@@ -86,7 +86,7 @@ diff --git a/Source/Core/VideoCommon/Fifo.cpp b/Source/Core/VideoCommon/Fifo.cpp
            // check if we are able to run this buffer
            while (!command_processor.IsInterruptWaiting() &&
 -                 fifo.bFF_GPReadEnable.load(std::memory_order_relaxed) &&
-+                 fifo.bFF_GPReadEnable.load(std::memory_order_acquire) &&
++                 fifo.bFF_GPReadEnable.load(std::memory_order_seq_cst) &&
                   fifo.CPReadWriteDistance.load(std::memory_order_relaxed) &&
                   !AtBreakpoint(m_system))
            {

@@ -34,11 +34,35 @@ const compiler = compilerCandidates.find((candidate) => {
   return probe.status === 0;
 });
 
+function locateEmsdkRoot() {
+  for (const envDir of [process.env.EMSDK, process.env.EMSDK_ROOT]) {
+    if (envDir && existsSync(join(envDir, "upstream/bin/clang++"))) return envDir;
+  }
+  let probe = root;
+  for (let i = 0; i < 6; i++) {
+    const cand = join(probe, "tools/emsdk-5.0.7-linux-x64");
+    if (existsSync(join(cand, "upstream/bin/clang++"))) return cand;
+    const parent = dirname(probe);
+    if (parent === probe) break;
+    probe = parent;
+  }
+  return null;
+}
+
+const emsdkRoot = locateEmsdkRoot();
+const wasmClang = emsdkRoot ? join(emsdkRoot, "upstream/bin/clang++") : null;
+const wasmSysrootInclude = emsdkRoot ? join(emsdkRoot, "upstream/emscripten/cache/sysroot/include") : null;
+
 const requireNative = process.env.RETROM_REQUIRE_NATIVE_TESTS === "1";
 const nativeSkip = !existsSync(ciSourcePath)
   ? (requireNative ? false : "patched Dolphin vendor sources are unavailable")
   : !compiler
     ? (requireNative ? false : "native C++ compiler (clang++/g++) is unavailable")
+    : false;
+const wasmSimdSkip = !existsSync(hashPath)
+  ? (requireNative ? false : "patched Dolphin vendor sources are unavailable")
+  : !wasmClang
+    ? (requireNative && (process.env.EMSDK || process.env.EMSDK_ROOT) ? false : "Emscripten wasm32 clang++ is unavailable")
     : false;
 
 function between(source, first, next) {
@@ -875,7 +899,8 @@ test(
       "          // check if we are able to run this buffer\n          while (",
       "\n          {"
     );
-    assert.match(fifoWhileCond, /fifo\.bFF_GPReadEnable\.load\(std::memory_order_acquire\)/);
+    assert.match(fifoWhileCond, /fifo\.bFF_GPReadEnable\.load\(std::memory_order_seq_cst\)/);
+    assert.match(setCpCtrlBody, /bFF_GPReadEnable\.store\(m_cp_ctrl_reg\.GPReadEnable, std::memory_order_seq_cst\)/);
 
     const driver = String.raw`
 #include <atomic>
@@ -913,9 +938,19 @@ struct MockCtrlReg {
 
 struct MockFifoManager {
   Common::BlockingLoop m_gpu_mainloop;
+  bool deterministic = false;
+  std::atomic<u32> run_gpu_calls{0};
+  bool UseDeterministicGPUThread() const { return deterministic; }
   void SyncGPUForRegisterAccess() {}
-  void RunGpu() { m_gpu_mainloop.Wakeup(); }
-  void FlushGpu() { m_gpu_mainloop.Wait(); }
+  void RunGpu() {
+    run_gpu_calls.fetch_add(1, std::memory_order_relaxed);
+    if (!deterministic)
+      m_gpu_mainloop.Wakeup();
+  }
+  void FlushGpu() {
+    if (!deterministic)
+      m_gpu_mainloop.Wait();
+  }
 };
 
 struct MockSystem {
@@ -935,6 +970,17 @@ ${setCpCtrlBody}
 }
 
 int main() {
+  // Verify deterministic GPU thread mode does not spuriously invoke RunGpu() on disable.
+  {
+    MockSystem det_sys;
+    det_sys.fifo_mgr.deterministic = true;
+    CommandProcessorManager det_cp{det_sys, {}, {}};
+    det_cp.m_fifo.bFF_GPReadEnable.store(true, std::memory_order_seq_cst);
+    det_cp.m_cp_ctrl_reg.GPReadEnable = false;
+    det_cp.SetCpControlRegister();
+    assert(det_sys.fifo_mgr.run_gpu_calls.load(std::memory_order_relaxed) == 0);
+  }
+
   MockSystem sys;
   CommandProcessorManager cp{sys, {}, {}};
 
@@ -943,13 +989,13 @@ int main() {
   std::atomic<u32> chunks_decoded{0};
   std::atomic<u32> in_flight_catches{0};
 
-  // Start GPU thread with AllowSleep() cleared (busy-looping in STATE_DONE between bursts)
-  // to explicitly exercise BlockingLoop's hardest race window.
+  // Start GPU thread and exercise all three BlockingLoop states (STATE_DONE busy-loop,
+  // STATE_NEED_EXECUTION load-only Wakeup fast path, and STATE_SLEEPING via AllowSleep).
   sys.fifo_mgr.m_gpu_mainloop.Prepare();
   std::thread gpu_thread([&] {
     sys.fifo_mgr.m_gpu_mainloop.Run([&] {
       auto& fifo = cp.m_fifo;
-      while (fifo.bFF_GPReadEnable.load(std::memory_order_acquire) &&
+      while (fifo.bFF_GPReadEnable.load(std::memory_order_seq_cst) &&
              fifo.CPReadWriteDistance.load(std::memory_order_relaxed)) {
         u32 readPtr = fifo.CPReadPointer.load(std::memory_order_relaxed);
         if (readPtr == fifo.CPEnd.load(std::memory_order_relaxed))
@@ -972,8 +1018,12 @@ int main() {
     });
   });
 
-  // Exercise 25 FIFO disable + reprogram cycles while GPU is mid-chunk.
-  for (u32 cycle = 0; cycle < 25; ++cycle) {
+  // Exercise 30 FIFO disable + reprogram cycles across STATE_DONE, STATE_NEED_EXECUTION, and STATE_SLEEPING.
+  for (u32 cycle = 0; cycle < 30; ++cycle) {
+    if (cycle % 3 == 2) {
+      sys.fifo_mgr.m_gpu_mainloop.AllowSleep();
+      std::this_thread::sleep_for(std::chrono::microseconds(200));
+    }
     const u32 old_rd = 0x0016b800u + (cycle * 32u);
     cp.m_fifo.CPReadPointer.store(old_rd, std::memory_order_relaxed);
     cp.m_fifo.SafeCPReadPointer.store(old_rd, std::memory_order_relaxed);
@@ -992,6 +1042,11 @@ int main() {
     }
     if (gpu_in_chunk.load(std::memory_order_acquire))
       in_flight_catches.fetch_add(1, std::memory_order_relaxed);
+
+    // On every 3rd cycle, force m_running_state into STATE_NEED_EXECUTION right before disable
+    // (simulating GatherPipeBursted) to exercise Wakeup()'s load-only fast path.
+    if (cycle % 3 == 1)
+      sys.fifo_mgr.RunGpu();
 
     // CPU disables GPReadEnable via actual CommandProcessorManager::SetCpControlRegister().
     cp.m_cp_ctrl_reg.GPReadEnable = false;
@@ -1016,8 +1071,8 @@ int main() {
   sys.fifo_mgr.m_gpu_mainloop.Stop();
   gpu_thread.join();
 
-  assert(chunks_decoded.load(std::memory_order_relaxed) >= 25);
-  assert(in_flight_catches.load(std::memory_order_relaxed) >= 15);
+  assert(chunks_decoded.load(std::memory_order_relaxed) >= 30);
+  assert(in_flight_catches.load(std::memory_order_relaxed) >= 18);
   assert(underflows.load(std::memory_order_relaxed) == 0);
   return 0;
 }
@@ -1025,6 +1080,8 @@ int main() {
     compileAndRun("dualcore_fifo_sync_exec", driver, ["-pthread"]);
   }
 );
+
+let hostSimdRefHashes = null;
 
 test(
   "actual Common::GetHash64_WasmSimd128 full-hashes all bytes, catches glyph/position edits, handles all tails and unaligned inputs, and respects sampled fallback",
@@ -1159,9 +1216,201 @@ int main() {
   (void)GetHash64_WasmSimd128(tex.data(), static_cast<u32>(tex.size()), 0);  // samples == 0 -> full SIMD path
   assert(s_murmur_fallback_calls == 1);
 
+  printf("%llx %llx %llx\n",
+         static_cast<unsigned long long>(h_empty_null),
+         static_cast<unsigned long long>(h_base_align),
+         static_cast<unsigned long long>(hoa));
   return 0;
 }
 `;
-    compileAndRun("wasm_simd128_hash_exec", driver);
+    const hostOut = compileAndRun("wasm_simd128_hash_exec", `#include <cstdio>\n${driver}`);
+    const [hostEmpty, hostAlign, hostOrderA] = hostOut.trim().split(/\s+/);
+    assert.ok(hostEmpty && hostAlign && hostOrderA, "host reference hashes emitted");
+    hostSimdRefHashes = {
+      empty: BigInt(`0x${hostEmpty}`),
+      align: BigInt(`0x${hostAlign}`),
+      orderA: BigInt(`0x${hostOrderA}`),
+    };
+  }
+);
+
+test(
+  "actual Common::GetHash64_WasmSimd128 compiled to wasm32 -msimd128 executes in V8 with exact bit-for-bit parity and avalanche",
+  { skip: wasmSimdSkip },
+  () => {
+    assert.ok(wasmClang && wasmSysrootInclude, "Emscripten wasm32 clang++ is required");
+    const hashSrc = readFileSync(hashPath, "utf8").replaceAll("\r\n", "\n");
+    const simdBody = between(
+      hashSrc,
+      "static inline u64 MixHash64Final(u64 k)",
+      "\n#endif\n\nusing TextureHashFunction"
+    );
+
+    const wasmCpp = String.raw`
+#include <stddef.h>
+#include <stdint.h>
+#include <wasm_simd128.h>
+
+using u8 = uint8_t;
+using u32 = uint32_t;
+using u64 = uint64_t;
+
+namespace std {
+static inline u64 rotl(u64 x, int r) noexcept {
+  return (x << r) | (x >> (64 - r));
+}
+static inline void* memcpy(void* dst, const void* src, size_t n) noexcept {
+  return __builtin_memcpy(dst, src, n);
+}
+}  // namespace std
+
+static u32 s_murmur_fallback_calls = 0;
+static u64 GetMurmurHash3(const u8*, u32 len, u32 samples) {
+  ++s_murmur_fallback_calls;
+  return (static_cast<u64>(len) << 32) | samples;
+}
+
+${simdBody}
+
+alignas(16) static u8 g_arena[256 * 1024];
+
+extern "C" {
+__attribute__((export_name("arena_ptr"))) u32 arena_ptr() {
+  return static_cast<u32>(reinterpret_cast<uintptr_t>(g_arena));
+}
+__attribute__((export_name("hash64"))) u64 hash64(u32 ptr, u32 len, u32 samples) {
+  return GetHash64_WasmSimd128(reinterpret_cast<const u8*>(static_cast<uintptr_t>(ptr)), len, samples);
+}
+__attribute__((export_name("fallback_calls"))) u32 fallback_calls() {
+  return s_murmur_fallback_calls;
+}
+__attribute__((export_name("reset_fallback_calls"))) void reset_fallback_calls() {
+  s_murmur_fallback_calls = 0;
+}
+}
+`;
+    const temporaryRoot = resolve(tmpdir());
+    const work = mkdtempSync(join(temporaryRoot, "wasm-dolphin-simd128-"));
+    const input = join(work, "hash_simd128.cpp");
+    const output = join(work, "hash_simd128.wasm");
+    try {
+      writeFileSync(input, wasmCpp);
+      const compile = spawnSync(
+        wasmClang,
+        [
+          "--target=wasm32",
+          "-std=c++20",
+          "-O3",
+          "-msimd128",
+          "-fno-exceptions",
+          "-fno-rtti",
+          "-nostdlib",
+          "-isystem",
+          wasmSysrootInclude,
+          "-Wl,--no-entry",
+          input,
+          "-o",
+          output,
+        ],
+        { cwd: root, encoding: "utf8", timeout: 60000 }
+      );
+      assert.equal(
+        compile.status,
+        0,
+        [compile.error?.message, compile.stderr, compile.stdout].filter(Boolean).join("\n")
+      );
+      const wasmBytes = readFileSync(output);
+      // Confirm real SIMD128 prefix opcode (0xfd) is present in the compiled binary
+      assert.ok(wasmBytes.includes(0xfd), "compiled wasm32 binary must contain SIMD128 (0xfd) instructions");
+      const mod = new WebAssembly.Module(wasmBytes);
+      assert.equal(WebAssembly.Module.imports(mod).length, 0);
+      const inst = new WebAssembly.Instance(mod, {});
+      const { memory, arena_ptr, hash64, fallback_calls, reset_fallback_calls } = inst.exports;
+      const base = arena_ptr();
+      const mem = new Uint8Array(memory.buffer);
+      const u64 = (v) => BigInt.asUintN(64, v);
+
+      // 1) Empty / nullptr parity with deterministic constant
+      const hNull = u64(hash64(0, 0, 0));
+      mem[base] = 0x5a;
+      assert.equal(u64(hash64(base, 0, 0)), hNull);
+
+      // 2) All lengths 1..191 with surrounding OOB sentinel guards
+      const slotA = base;
+      const slotB = base + 512;
+      for (let len = 1; len < 192; len++) {
+        mem.fill(0xaa, slotA, slotA + len + 32);
+        mem.fill(0x55, slotB, slotB + len + 32);
+        for (let i = 0; i < len; i++) {
+          const val = (i * 37 + 13) & 0xff;
+          mem[slotA + 16 + i] = val;
+          mem[slotB + 16 + i] = val;
+        }
+        const ha = u64(hash64(slotA + 16, len, 0));
+        const hb = u64(hash64(slotB + 16, len, 0));
+        assert.equal(ha, hb, `sentinel guard mismatch at len=${len}`);
+        mem[slotB + 16 + len - 1] ^= 0x01;
+        assert.notEqual(u64(hash64(slotB + 16, len, 0)), ha, `last byte flip missed at len=${len}`);
+      }
+
+      // 3) Unaligned pointer offsets +1..+15 (validates real v128.load unaligned lowering)
+      for (let i = 0; i < 257; i++) mem[slotA + i] = (i * 19 + 7) & 0xff;
+      const hAlign = u64(hash64(slotA, 257, 0));
+      if (hostSimdRefHashes) {
+        assert.equal(hNull, hostSimdRefHashes.empty, "wasm32 -msimd128 empty hash must match host C++20 reference");
+        assert.equal(hAlign, hostSimdRefHashes.align, "wasm32 -msimd128 257B hash must match host C++20 reference");
+      }
+      for (let off = 1; off < 16; off++) {
+        mem.fill(0xcc, slotB, slotB + 512);
+        mem.set(mem.subarray(slotA, slotA + 257), slotB + off);
+        assert.equal(u64(hash64(slotB + off, 257, 0)), hAlign, `unaligned mismatch at off=${off}`);
+      }
+
+      // 4) Exhaustive 1024-bit single-bit flip collision + avalanche check on 128B buffer
+      for (let i = 0; i < 128; i++) mem[slotA + i] = (i * 73 + 11) & 0xff;
+      const hBase = u64(hash64(slotA, 128, 0));
+      const seen = new Set([hBase]);
+      let totalHamming = 0;
+      for (let bit = 0; bit < 1024; bit++) {
+        const byteIdx = bit >> 3;
+        const mask = 1 << (bit & 7);
+        mem[slotA + byteIdx] ^= mask;
+        const h = u64(hash64(slotA, 128, 0));
+        assert.equal(seen.has(h), false, `collision on bit ${bit}`);
+        seen.add(h);
+        let diff = h ^ hBase;
+        while (diff) {
+          totalHamming += Number(diff & 1n);
+          diff >>= 1n;
+        }
+        mem[slotA + byteIdx] ^= mask;
+      }
+      const meanHamming = totalHamming / 1024;
+      assert.ok(meanHamming >= 28 && meanHamming <= 36, `expected ~32-bit avalanche, got ${meanHamming}`);
+
+      // 5) 128 KiB dynamic texture single-bit glyph edits + sampled fallback boundary
+      const texBase = base + 4096;
+      const texLen = 128 * 1024;
+      mem.fill(0, texBase, texBase + texLen);
+      const texSeen = new Set([u64(hash64(texBase, texLen, 0))]);
+      for (const off of [0, 1, 7, 15, 16, 31, 32, 48, 63, 64, 128, 1023, 32768, 65536, 98304, 131071]) {
+        mem[texBase + off] ^= 0x80;
+        const h = u64(hash64(texBase, texLen, 0));
+        assert.equal(texSeen.has(h), false, `128 KiB glyph edit collision at offset ${off}`);
+        texSeen.add(h);
+        mem[texBase + off] ^= 0x80;
+      }
+
+      reset_fallback_calls();
+      hash64(texBase, 1024, 128);
+      assert.equal(fallback_calls(), 0);
+      hash64(texBase, 1032, 128);
+      assert.equal(fallback_calls(), 1);
+      hash64(texBase, texLen, 0);
+      assert.equal(fallback_calls(), 1);
+    } finally {
+      assert.equal(dirname(resolve(work)), temporaryRoot);
+      rmSync(work, { recursive: true, force: true });
+    }
   }
 );
