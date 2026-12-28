@@ -2,7 +2,7 @@
 
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { readFileSync } from 'node:fs';
+import { readdirSync, readFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
@@ -164,7 +164,34 @@ test('WASM SIMD128 texture hash, SyncOnSkipIdle, and global SafeTextureCacheColo
   // Dual-core idle skipping must flush the GPU FIFO (matching upstream Dolphin's default)
   // so VI does not race past in-flight GPU work and drop presented frames.
   assert.match(coreSrc, /Config::SetBase\(Config::MAIN_SYNC_ON_SKIP_IDLE, true\);/);
-  assert.doesNotMatch(coreSrc, /Config::SetBase\(Config::MAIN_SYNC_ON_SKIP_IDLE, false\);/);
+  assert.doesNotMatch(
+    coreSrc,
+    /Config::Set(?:Base|BaseOrCurrent|Current)\(Config::MAIN_SYNC_ON_SKIP_IDLE,\s*false\)/
+  );
+
+  // No Retrom patch may override MAIN_SYNC_ON_SKIP_IDLE back to false, and the JIT perf
+  // overlay must keep branchIsIdleLoop / CheckIdle exclusions intact on every loop, CFG,
+  // and short-block promotion path so CheckIdle -> CoreTiming::Idle() -> FlushGpu() always runs.
+  const retromPatchDir = join(root, 'patches/dolphin-wasm/retrom');
+  for (const name of readdirSync(retromPatchDir).filter((f) => f.endsWith('.patch'))) {
+    const patchText = readFileSync(join(retromPatchDir, name), 'utf8');
+    assert.doesNotMatch(
+      patchText,
+      /MAIN_SYNC_ON_SKIP_IDLE,\s*false/,
+      `${name} must not disable MAIN_SYNC_ON_SKIP_IDLE`
+    );
+  }
+  const jitPatch = readFileSync(
+    join(retromPatchDir, '0002-retrom-ppc-wasm-jit-perf.patch'),
+    'utf8'
+  );
+  assert.match(
+    jitPatch,
+    /callback != AnyCallbackCast\(FastBranch\) && callback != AnyCallbackCast\(CheckIdle\)/
+  );
+  assert.match(jitPatch, /if \(term\.skip \|\| term\.inst\.OPCD != 16 \|\| term\.inst\.LK_2 \|\| term\.branchIsIdleLoop\)/);
+  assert.match(jitPatch, /if \(lterm\.skip \|\| lterm\.branchIsIdleLoop\)/);
+  assert.match(jitPatch, /if \(term\.skip \|\| term\.branchIsIdleLoop\)/);
 
   for (const gameId of ['GM8E01', 'GSAE01', 'PZLE01', 'GXXE01', 'GALE01', 'G4QE01']) {
     assert.equal(hashPatch.includes(gameId), false, `hash patch must not branch on game ID ${gameId}`);

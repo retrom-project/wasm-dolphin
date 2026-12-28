@@ -19,6 +19,8 @@ const ciSourcePath = join(dolphinCoreDir, "Core/PowerPC/CachedInterpreter/Cached
 const gpFifoPath = join(dolphinCoreDir, "Core/HW/GPFifo.cpp");
 const cpPath = join(dolphinCoreDir, "VideoCommon/CommandProcessor.cpp");
 const fifoPath = join(dolphinCoreDir, "VideoCommon/Fifo.cpp");
+const coreTimingPath = join(dolphinCoreDir, "Core/CoreTiming.cpp");
+const webCorePath = join(root, "core/upstream/dolphin_web_core.cpp");
 const hashPath = join(dolphinCoreDir, "Common/Hash.cpp");
 
 const compilerCandidates = [
@@ -1078,6 +1080,192 @@ int main() {
 }
 `;
     compileAndRun("dualcore_fifo_sync_exec", driver, ["-pthread"]);
+  }
+);
+
+test(
+  "actual CoreTimingManager::Idle + FifoManager::FlushGpu syncs dual-core GPU FIFO before idle-skipping VI and lets BlockingLoop sleep",
+  { skip: nativeSkip },
+  () => {
+    const coreTimingSrc = readFileSync(coreTimingPath, "utf8").replaceAll("\r\n", "\n");
+    const fifoSrc = readFileSync(fifoPath, "utf8").replaceAll("\r\n", "\n");
+    const webCoreSrc = readFileSync(webCorePath, "utf8").replaceAll("\r\n", "\n");
+
+    const syncMatch = /Config::SetBase\(Config::MAIN_SYNC_ON_SKIP_IDLE,\s*(true|false)\);/.exec(
+      webCoreSrc
+    );
+    assert.ok(syncMatch, "dolphin_web_core.cpp must configure Config::MAIN_SYNC_ON_SKIP_IDLE");
+    const configuredSyncOnSkipIdle = syncMatch[1];
+
+    const idleBody = between(
+      coreTimingSrc,
+      "void CoreTimingManager::Idle()\n{",
+      "\n}\n\nstd::string CoreTimingManager::GetScheduledEventsSummary()"
+    );
+    const flushBody = between(
+      fifoSrc,
+      "void FifoManager::FlushGpu()\n{",
+      "\n}\n\nvoid FifoManager::GpuMaySleep()"
+    );
+
+    const driver = String.raw`
+#include <atomic>
+#include <cassert>
+#include <chrono>
+#include <cstdint>
+#include <thread>
+
+#include "Common/BlockingLoop.h"
+#include "Common/CommonTypes.h"
+
+namespace PowerPC {
+struct PowerPCState {
+  int downcount = 0;
+};
+static void UpdatePerformanceMonitor(int, int, int, PowerPCState&) {}
+}
+
+struct MockSystem;
+
+struct FifoManager {
+  MockSystem& m_system;
+  Common::BlockingLoop m_gpu_mainloop;
+  bool m_use_deterministic_gpu_thread = false;
+  void FlushGpu();
+  void RunGpu() { m_gpu_mainloop.Wakeup(); }
+};
+
+struct MockSystem {
+  bool dual_core = true;
+  PowerPC::PowerPCState ppc_state{};
+  FifoManager fifo{*this};
+  bool IsDualCoreMode() const { return dual_core; }
+  FifoManager& GetFifo() { return fifo; }
+  PowerPC::PowerPCState& GetPPCState() { return ppc_state; }
+};
+
+${flushBody}
+}
+
+struct CoreTimingManager {
+  MockSystem& m_system;
+  bool m_config_sync_on_skip_idle = ${configuredSyncOnSkipIdle};
+  s64 m_idled_cycles = 0;
+  static int DowncountToCycles(int dc) { return dc; }
+  void Idle();
+};
+
+${idleBody}
+}
+
+int main() {
+  // 1) Configured SyncOnSkipIdle (from dolphin_web_core.cpp) MUST flush the dual-core GPU
+  //    FIFO before zeroing downcount / advancing VI, so PE_FINISH completes before VBlank
+  //    and BlockingLoop sleeps cleanly between frames instead of busy-spinning.
+  {
+    MockSystem sys;
+    CoreTimingManager ct{sys};
+    assert(ct.m_config_sync_on_skip_idle == true);
+
+    std::atomic<bool> work_pending{false};
+    std::atomic<bool> pe_finish_done{false};
+    std::atomic<u64> idle_payload_calls{0};
+
+    sys.fifo.m_gpu_mainloop.Prepare();
+    std::thread gpu_thread([&] {
+      sys.fifo.m_gpu_mainloop.Run([&] {
+        if (work_pending.exchange(false, std::memory_order_acq_rel)) {
+          std::this_thread::sleep_for(std::chrono::milliseconds(2));
+          pe_finish_done.store(true, std::memory_order_release);
+        } else {
+          idle_payload_calls.fetch_add(1, std::memory_order_relaxed);
+        }
+      }, 100);
+    });
+
+    for (int frame = 0; frame < 20; ++frame) {
+      pe_finish_done.store(false, std::memory_order_release);
+      work_pending.store(true, std::memory_order_release);
+      sys.ppc_state.downcount = 50000;
+      sys.fifo.RunGpu();
+      ct.Idle();
+      // GPU burst must have finished before Idle() returned and zeroed downcount.
+      assert(pe_finish_done.load(std::memory_order_acquire) == true);
+      assert(sys.ppc_state.downcount == 0);
+    }
+    assert(ct.m_idled_cycles == 20 * 50000);
+
+    // Let BlockingLoop sit idle for 15ms: because FlushGpu()->Wait() set m_may_sleep,
+    // the GPU thread sleeps instead of busy-spinning hundreds of thousands of times.
+    const u64 idle_before = idle_payload_calls.load(std::memory_order_relaxed);
+    std::this_thread::sleep_for(std::chrono::milliseconds(15));
+    const u64 idle_after = idle_payload_calls.load(std::memory_order_relaxed);
+    assert(idle_after - idle_before <= 4);
+
+    sys.fifo.m_gpu_mainloop.Stop();
+    gpu_thread.join();
+  }
+
+  // 2) Control case (SyncOnSkipIdle == false): proves Idle() returns while GPU FIFO
+  //    work is still in flight (reproducing the missed-VBlank / duplicate-XFB drop).
+  {
+    MockSystem sys;
+    CoreTimingManager ct{sys};
+    ct.m_config_sync_on_skip_idle = false;
+
+    std::atomic<bool> work_pending{false};
+    std::atomic<bool> pe_finish_done{false};
+    std::atomic<bool> gpu_started{false};
+
+    sys.fifo.m_gpu_mainloop.Prepare();
+    std::thread gpu_thread([&] {
+      sys.fifo.m_gpu_mainloop.Run([&] {
+        if (work_pending.exchange(false, std::memory_order_acq_rel)) {
+          gpu_started.store(true, std::memory_order_release);
+          std::this_thread::sleep_for(std::chrono::milliseconds(20));
+          pe_finish_done.store(true, std::memory_order_release);
+        }
+      }, 100);
+    });
+
+    work_pending.store(true, std::memory_order_release);
+    sys.ppc_state.downcount = 50000;
+    sys.fifo.RunGpu();
+    while (!gpu_started.load(std::memory_order_acquire))
+      std::this_thread::yield();
+    ct.Idle();
+    // Without SyncOnSkipIdle, Idle() returns immediately while GPU work is still in flight.
+    assert(pe_finish_done.load(std::memory_order_acquire) == false);
+    assert(sys.ppc_state.downcount == 0);
+
+    sys.fifo.m_gpu_mainloop.Stop();
+    gpu_thread.join();
+    assert(pe_finish_done.load(std::memory_order_acquire) == true);
+  }
+
+  // 3) Single-core and deterministic GPU thread modes must return without blocking
+  //    even when the BlockingLoop worker thread is not running.
+  {
+    MockSystem sys;
+    sys.dual_core = false;
+    CoreTimingManager ct{sys};
+    sys.ppc_state.downcount = 1234;
+    ct.Idle();
+    assert(sys.ppc_state.downcount == 0);
+    assert(ct.m_idled_cycles == 1234);
+
+    sys.dual_core = true;
+    sys.fifo.m_use_deterministic_gpu_thread = true;
+    sys.ppc_state.downcount = 5678;
+    ct.Idle();
+    assert(sys.ppc_state.downcount == 0);
+    assert(ct.m_idled_cycles == 1234 + 5678);
+  }
+
+  return 0;
+}
+`;
+    compileAndRun("coretiming_sync_on_skip_idle_exec", driver, ["-pthread"]);
   }
 );
 
