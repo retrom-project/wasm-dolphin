@@ -19,6 +19,9 @@ const ciSourcePath = join(dolphinCoreDir, "Core/PowerPC/CachedInterpreter/Cached
 const gpFifoPath = join(dolphinCoreDir, "Core/HW/GPFifo.cpp");
 const cpPath = join(dolphinCoreDir, "VideoCommon/CommandProcessor.cpp");
 const fifoPath = join(dolphinCoreDir, "VideoCommon/Fifo.cpp");
+const coreTimingPath = join(dolphinCoreDir, "Core/CoreTiming.cpp");
+const webGpuGfxPath = join(dolphinCoreDir, "VideoBackends/WebGPU/WebGPUGfx.cpp");
+const webCorePath = join(root, "core/upstream/dolphin_web_core.cpp");
 const hashPath = join(dolphinCoreDir, "Common/Hash.cpp");
 
 const compilerCandidates = [
@@ -1078,6 +1081,459 @@ int main() {
 }
 `;
     compileAndRun("dualcore_fifo_sync_exec", driver, ["-pthread"]);
+  }
+);
+
+test(
+  "actual CoreTimingManager::Idle + FifoManager::FlushGpu syncs dual-core GPU FIFO before idle-skipping VI and lets BlockingLoop sleep",
+  { skip: nativeSkip },
+  () => {
+    const coreTimingSrc = readFileSync(coreTimingPath, "utf8").replaceAll("\r\n", "\n");
+    const fifoSrc = readFileSync(fifoPath, "utf8").replaceAll("\r\n", "\n");
+    const webCoreSrc = readFileSync(webCorePath, "utf8").replaceAll("\r\n", "\n");
+
+    const syncMatch = /Config::SetBase\(Config::MAIN_SYNC_ON_SKIP_IDLE,\s*(true|false)\);/.exec(
+      webCoreSrc
+    );
+    assert.ok(syncMatch, "dolphin_web_core.cpp must configure Config::MAIN_SYNC_ON_SKIP_IDLE");
+    const configuredSyncOnSkipIdle = syncMatch[1];
+
+    const idleBody = between(
+      coreTimingSrc,
+      "void CoreTimingManager::Idle()\n{",
+      "\n}\n\nstd::string CoreTimingManager::GetScheduledEventsSummary()"
+    );
+    const flushBody = between(
+      fifoSrc,
+      "void FifoManager::FlushGpu()\n{",
+      "\n}\n\nvoid FifoManager::GpuMaySleep()"
+    );
+
+    const driver = String.raw`
+#include <atomic>
+#include <cassert>
+#include <chrono>
+#include <cstdint>
+#include <thread>
+
+#include "Common/BlockingLoop.h"
+#include "Common/CommonTypes.h"
+
+namespace PowerPC {
+struct PowerPCState {
+  int downcount = 0;
+};
+static void UpdatePerformanceMonitor(int, int, int, PowerPCState&) {}
+}
+
+struct MockSystem;
+
+struct FifoManager {
+  MockSystem& m_system;
+  Common::BlockingLoop m_gpu_mainloop;
+  bool m_use_deterministic_gpu_thread = false;
+  void FlushGpu();
+  void RunGpu() { m_gpu_mainloop.Wakeup(); }
+};
+
+struct MockSystem {
+  bool dual_core = true;
+  PowerPC::PowerPCState ppc_state{};
+  FifoManager fifo{*this};
+  bool IsDualCoreMode() const { return dual_core; }
+  FifoManager& GetFifo() { return fifo; }
+  PowerPC::PowerPCState& GetPPCState() { return ppc_state; }
+};
+
+${flushBody}
+}
+
+struct CoreTimingManager {
+  MockSystem& m_system;
+  bool m_config_sync_on_skip_idle = ${configuredSyncOnSkipIdle};
+  s64 m_idled_cycles = 0;
+  static int DowncountToCycles(int dc) { return dc; }
+  void Idle();
+};
+
+${idleBody}
+}
+
+int main() {
+  // 1) Configured SyncOnSkipIdle (from dolphin_web_core.cpp) MUST flush the dual-core GPU
+  //    FIFO before zeroing downcount / advancing VI, so PE_FINISH completes before VBlank
+  //    and BlockingLoop sleeps cleanly between frames instead of busy-spinning.
+  {
+    MockSystem sys;
+    CoreTimingManager ct{sys};
+    assert(ct.m_config_sync_on_skip_idle == true);
+
+    std::atomic<bool> work_pending{false};
+    std::atomic<bool> pe_finish_done{false};
+    std::atomic<u64> idle_payload_calls{0};
+
+    sys.fifo.m_gpu_mainloop.Prepare();
+    std::thread gpu_thread([&] {
+      sys.fifo.m_gpu_mainloop.Run([&] {
+        if (work_pending.exchange(false, std::memory_order_acq_rel)) {
+          std::this_thread::sleep_for(std::chrono::milliseconds(2));
+          pe_finish_done.store(true, std::memory_order_release);
+        } else {
+          idle_payload_calls.fetch_add(1, std::memory_order_relaxed);
+        }
+      }, 100);
+    });
+
+    for (int frame = 0; frame < 20; ++frame) {
+      pe_finish_done.store(false, std::memory_order_release);
+      work_pending.store(true, std::memory_order_release);
+      sys.ppc_state.downcount = 50000;
+      sys.fifo.RunGpu();
+      ct.Idle();
+      // GPU burst must have finished before Idle() returned and zeroed downcount.
+      assert(pe_finish_done.load(std::memory_order_acquire) == true);
+      assert(sys.ppc_state.downcount == 0);
+    }
+    assert(ct.m_idled_cycles == 20 * 50000);
+
+    // Let BlockingLoop sit idle for 15ms: because FlushGpu()->Wait() set m_may_sleep,
+    // the GPU thread sleeps instead of busy-spinning hundreds of thousands of times.
+    const u64 idle_before = idle_payload_calls.load(std::memory_order_relaxed);
+    std::this_thread::sleep_for(std::chrono::milliseconds(15));
+    const u64 idle_after = idle_payload_calls.load(std::memory_order_relaxed);
+    assert(idle_after - idle_before <= 4);
+
+    sys.fifo.m_gpu_mainloop.Stop();
+    gpu_thread.join();
+  }
+
+  // 2) Control case (SyncOnSkipIdle == false): proves Idle() returns while GPU FIFO
+  //    work is still in flight (reproducing the missed-VBlank / duplicate-XFB drop).
+  {
+    MockSystem sys;
+    CoreTimingManager ct{sys};
+    ct.m_config_sync_on_skip_idle = false;
+
+    std::atomic<bool> work_pending{false};
+    std::atomic<bool> pe_finish_done{false};
+    std::atomic<bool> gpu_started{false};
+
+    sys.fifo.m_gpu_mainloop.Prepare();
+    std::thread gpu_thread([&] {
+      sys.fifo.m_gpu_mainloop.Run([&] {
+        if (work_pending.exchange(false, std::memory_order_acq_rel)) {
+          gpu_started.store(true, std::memory_order_release);
+          std::this_thread::sleep_for(std::chrono::milliseconds(20));
+          pe_finish_done.store(true, std::memory_order_release);
+        }
+      }, 100);
+    });
+
+    work_pending.store(true, std::memory_order_release);
+    sys.ppc_state.downcount = 50000;
+    sys.fifo.RunGpu();
+    while (!gpu_started.load(std::memory_order_acquire))
+      std::this_thread::yield();
+    ct.Idle();
+    // Without SyncOnSkipIdle, Idle() returns immediately while GPU work is still in flight.
+    assert(pe_finish_done.load(std::memory_order_acquire) == false);
+    assert(sys.ppc_state.downcount == 0);
+
+    sys.fifo.m_gpu_mainloop.Stop();
+    gpu_thread.join();
+    assert(pe_finish_done.load(std::memory_order_acquire) == true);
+  }
+
+  // 3) Single-core and deterministic GPU thread modes must return without blocking
+  //    even when the BlockingLoop worker thread is not running.
+  {
+    MockSystem sys;
+    sys.dual_core = false;
+    CoreTimingManager ct{sys};
+    sys.ppc_state.downcount = 1234;
+    ct.Idle();
+    assert(sys.ppc_state.downcount == 0);
+    assert(ct.m_idled_cycles == 1234);
+
+    sys.dual_core = true;
+    sys.fifo.m_use_deterministic_gpu_thread = true;
+    sys.ppc_state.downcount = 5678;
+    ct.Idle();
+    assert(sys.ppc_state.downcount == 0);
+    assert(ct.m_idled_cycles == 1234 + 5678);
+  }
+
+  return 0;
+}
+`;
+    compileAndRun("coretiming_sync_on_skip_idle_exec", driver, ["-pthread"]);
+  }
+);
+
+test(
+  "actual WebGPU async shader/pipeline deferred emission keeps SPSC cmd_stream strictly video-thread-only and deduplicates shared shaders",
+  { skip: nativeSkip },
+  () => {
+    const wgpuGfxSrc = readFileSync(webGpuGfxPath, "utf8").replaceAll("\r\n", "\n");
+    const shaderStateDef = between(
+      wgpuGfxSrc,
+      "struct WebGPUShaderState\n{",
+      "\n// Day-24: a real shader."
+    );
+    const patchU32Def = between(
+      wgpuGfxSrc,
+      "static void PatchU32(",
+      "\nu32 WebGPUGfx::EnsurePipelineEmitted("
+    );
+    const ensureShaderDef = between(
+      wgpuGfxSrc,
+      "u32 WebGPUGfx::EnsureShaderEmitted(WebGPUShaderState* state)\n{",
+      "\nstd::unique_ptr<AbstractShader>\nWebGPUGfx::CreateShaderFromSource("
+    );
+    const ensurePipelineDef = between(
+      wgpuGfxSrc,
+      "u32 WebGPUGfx::EnsurePipelineEmitted(const WebGPUPipeline* pipeline)\n{",
+      "\nstd::unique_ptr<AbstractPipeline>\nWebGPUGfx::CreatePipeline("
+    );
+
+    const driver = String.raw`
+#include <atomic>
+#include <cassert>
+#include <cstdint>
+#include <cstring>
+#include <memory>
+#include <mutex>
+#include <string>
+#include <thread>
+#include <vector>
+
+using u8 = std::uint8_t;
+using u32 = std::uint32_t;
+
+enum class ShaderStage { Vertex = 0, Geometry = 1, Pixel = 2, Compute = 3 };
+enum class AbstractPipelineUsage { GX = 0, GXUber = 1, Utility = 2 };
+
+#define EM_ASM(...) do {} while (0)
+namespace DolphinWeb::WgpuDeepDiagnostics { static bool IsEnabled() { return false; } }
+static std::string LastShaderTranslateError() { return ""; }
+
+static thread_local bool t_in_webgpu_async_compiler = false;
+
+${shaderStateDef}
+
+struct MockCmdStream {
+  std::thread::id owner_thread;
+  bool is_ready = true;
+  u32 next_shader_id = 100;
+  u32 next_pipe_id = 1000;
+  u32 shader_push_count = 0;
+  u32 pipe_push_count = 0;
+  std::vector<std::vector<u32>> emitted_pcfg_words;
+
+  void EnsureRing() {
+    assert(std::this_thread::get_id() == owner_thread);
+  }
+  bool ready() const {
+    assert(std::this_thread::get_id() == owner_thread);
+    return is_ready;
+  }
+  u32 PushCreateShader(const char* data, size_t len, u32 stage) {
+    assert(std::this_thread::get_id() == owner_thread);
+    assert(data != nullptr && len > 0);
+    (void)stage;
+    ++shader_push_count;
+    return next_shader_id++;
+  }
+  u32 PushCreatePipelineCfg(const u8* data, size_t len) {
+    assert(std::this_thread::get_id() == owner_thread);
+    assert(data != nullptr && len >= 104 && (len % 4) == 0);
+    std::vector<u32> words(len / 4);
+    std::memcpy(words.data(), data, len);
+    assert(words[0] == 0x57504C33u);
+    assert(words[1] >= 100u && words[2] >= 100u);
+    emitted_pcfg_words.push_back(std::move(words));
+    ++pipe_push_count;
+    return next_pipe_id++;
+  }
+};
+
+struct WebGPUPipeline {
+  AbstractPipelineUsage usage = AbstractPipelineUsage::GX;
+  std::shared_ptr<WebGPUShaderState> m_vs_state;
+  std::shared_ptr<WebGPUShaderState> m_fs_state;
+  mutable std::vector<u8> m_deferred_blob;
+  mutable u32 m_bridge_id = 0;
+
+  u32 GetBridgeId() const { return m_bridge_id; }
+  void SetBridgeId(u32 id) const { m_bridge_id = id; }
+  const std::shared_ptr<WebGPUShaderState>& GetVsState() const { return m_vs_state; }
+  const std::shared_ptr<WebGPUShaderState>& GetFsState() const { return m_fs_state; }
+  std::vector<u8>& MutableDeferredBlob() const { return m_deferred_blob; }
+};
+
+struct WebGPUGfx {
+  MockCmdStream m_cmd_stream;
+  u32 m_shader_ok = 0;
+  u32 m_shader_fail = 0;
+  u32 m_test_vs_id = 0;
+  u32 m_test_fs_id = 0;
+
+  u32 EnsureShaderEmitted(WebGPUShaderState* state);
+  u32 EnsurePipelineEmitted(const WebGPUPipeline* pipeline);
+};
+
+${patchU32Def}
+${ensureShaderDef}
+${ensurePipelineDef}
+
+static std::vector<u8> MakeWpl3Blob(u32 cull_all, AbstractPipelineUsage usage) {
+  std::vector<u8> b(104, 0);
+  PatchU32(b, 0, 0x57504C33u);
+  const u32 flags = cull_all | (usage == AbstractPipelineUsage::GX ? 0x2u : 0u);
+  PatchU32(b, 24, flags);
+  return b;
+}
+
+int main() {
+  WebGPUGfx gfx;
+  gfx.m_cmd_stream.owner_thread = std::this_thread::get_id();
+
+  // Create 8 shared VS and 8 shared FS on 2 concurrent background compiler threads
+  // (plus 1 failed shader) while video thread concurrently creates utility pipelines
+  // and drains completed GX pipelines.
+  std::vector<std::shared_ptr<WebGPUShaderState>> vs_pool(8);
+  std::vector<std::shared_ptr<WebGPUShaderState>> fs_pool(8);
+  std::atomic<int> shaders_done{0};
+
+  auto build_shaders = [&](int start, int end) {
+    t_in_webgpu_async_compiler = true;
+    for (int i = start; i < end; ++i) {
+      auto vs = std::make_shared<WebGPUShaderState>();
+      vs->stage = ShaderStage::Vertex;
+      vs->wgsl = "@vertex fn main() -> @builtin(position) vec4<f32> { return vec4<f32>(0.0); } //" + std::to_string(i);
+      vs->translated = true;
+      // Calling EnsureShaderEmitted off-thread must be a strict no-op without touching cmd_stream.
+      assert(gfx.EnsureShaderEmitted(vs.get()) == 0);
+      vs_pool[i] = std::move(vs);
+
+      auto fs = std::make_shared<WebGPUShaderState>();
+      fs->stage = ShaderStage::Pixel;
+      fs->wgsl = "@fragment fn main() -> @location(0) vec4<f32> { return vec4<f32>(1.0); } //" + std::to_string(i);
+      fs->translated = true;
+      assert(gfx.EnsureShaderEmitted(fs.get()) == 0);
+      fs_pool[i] = std::move(fs);
+      shaders_done.fetch_add(1, std::memory_order_release);
+    }
+    t_in_webgpu_async_compiler = false;
+  };
+
+  std::thread t1(build_shaders, 0, 4);
+  std::thread t2(build_shaders, 4, 8);
+  t1.join();
+  t2.join();
+  assert(shaders_done.load() == 8);
+  assert(gfx.m_cmd_stream.shader_push_count == 0);
+
+  // Now spawn 2 background threads creating 64 GX pipelines sharing those 8 VS + 8 FS,
+  // while the video thread concurrently emits already-completed pipelines AND utility pipelines!
+  std::mutex completed_mu;
+  std::vector<std::unique_ptr<WebGPUPipeline>> completed;
+  std::atomic<int> workers_finished{0};
+
+  auto build_pipes = [&](int start, int end) {
+    t_in_webgpu_async_compiler = true;
+    for (int idx = start; idx < end; ++idx) {
+      auto vs = vs_pool[idx / 8];
+      auto fs = fs_pool[idx % 8];
+      // Background threads only inspect immutable translated flag (never wgsl or bridge_id!).
+      assert(vs->translated && fs->translated);
+      auto p = std::make_unique<WebGPUPipeline>();
+      p->usage = AbstractPipelineUsage::GX;
+      p->m_vs_state = vs;
+      p->m_fs_state = fs;
+      p->m_deferred_blob = MakeWpl3Blob(idx & 1u, AbstractPipelineUsage::GX);
+      assert(gfx.EnsurePipelineEmitted(p.get()) == 0);
+      {
+        std::lock_guard lock(completed_mu);
+        completed.push_back(std::move(p));
+      }
+    }
+    t_in_webgpu_async_compiler = false;
+    workers_finished.fetch_add(1, std::memory_order_release);
+  };
+
+  std::thread p1(build_pipes, 0, 32);
+  std::thread p2(build_pipes, 32, 64);
+
+  // Concurrently emit completed GX pipelines on the video thread AND 2 sync Utility pipelines.
+  std::vector<std::unique_ptr<WebGPUPipeline>> live_pipes;
+  for (int u = 0; u < 2; ++u) {
+    auto uvs = std::make_shared<WebGPUShaderState>();
+    uvs->stage = ShaderStage::Vertex;
+    uvs->wgsl = "@vertex fn main() -> @builtin(position) vec4<f32> { return vec4<f32>(0.0); }";
+    uvs->translated = true;
+    auto ufs = std::make_shared<WebGPUShaderState>();
+    ufs->stage = ShaderStage::Pixel;
+    ufs->wgsl = "@fragment fn main() -> @location(0) vec4<f32> { return vec4<f32>(1.0); }";
+    ufs->translated = true;
+    auto up = std::make_unique<WebGPUPipeline>();
+    up->usage = AbstractPipelineUsage::Utility;
+    up->m_vs_state = uvs;
+    up->m_fs_state = ufs;
+    up->m_deferred_blob = MakeWpl3Blob(0, AbstractPipelineUsage::Utility);
+    const u32 uid = gfx.EnsurePipelineEmitted(up.get());
+    assert(uid != 0);
+    assert(up->GetBridgeId() == uid);
+    assert(up->MutableDeferredBlob().empty());
+    live_pipes.push_back(std::move(up));
+  }
+
+  while (workers_finished.load(std::memory_order_acquire) < 2 || [&] {
+    std::lock_guard lock(completed_mu);
+    return !completed.empty();
+  }()) {
+    std::vector<std::unique_ptr<WebGPUPipeline>> batch;
+    {
+      std::lock_guard lock(completed_mu);
+      batch.swap(completed);
+    }
+    for (auto& gp : batch) {
+      const u32 id1 = gfx.EnsurePipelineEmitted(gp.get());
+      const u32 id2 = gfx.EnsurePipelineEmitted(gp.get());
+      assert(id1 != 0 && id1 == id2);
+      assert(gp->MutableDeferredBlob().empty());
+      live_pipes.push_back(std::move(gp));
+    }
+  }
+  p1.join();
+  p2.join();
+
+  // Verify exact deduplication: 8 shared VS + 8 shared FS + 2 utility VS + 2 utility FS = 20 shaders total!
+  assert(gfx.m_cmd_stream.shader_push_count == 20);
+  assert(gfx.m_shader_ok == 20);
+  assert(gfx.m_shader_fail == 0);
+  // 64 GX + 2 Utility = 66 pipelines emitted!
+  assert(gfx.m_cmd_stream.pipe_push_count == 66);
+  // Check WPL3 flags word[6]: first 2 are Utility (bit 1 == 0), remaining 64 are GX (bit 1 == 2).
+  assert((gfx.m_cmd_stream.emitted_pcfg_words[0][6] & 2u) == 0u);
+  assert((gfx.m_cmd_stream.emitted_pcfg_words[1][6] & 2u) == 0u);
+  for (size_t i = 2; i < gfx.m_cmd_stream.emitted_pcfg_words.size(); ++i) {
+    assert((gfx.m_cmd_stream.emitted_pcfg_words[i][6] & 2u) == 2u);
+  }
+
+  // Failed shader translation must fail cleanly without emitting or double-counting.
+  auto bad_vs = std::make_shared<WebGPUShaderState>();
+  bad_vs->stage = ShaderStage::Vertex;
+  bad_vs->translated = false;
+  assert(gfx.EnsureShaderEmitted(bad_vs.get()) == 0);
+  assert(gfx.EnsureShaderEmitted(bad_vs.get()) == 0);
+  assert(gfx.m_shader_fail == 1);
+  assert(gfx.m_cmd_stream.shader_push_count == 20);
+
+  return 0;
+}
+`;
+    compileAndRun("webgpu_async_shader_pipeline_exec", driver, ["-pthread"]);
   }
 );
 

@@ -620,7 +620,12 @@ void EnsureRuntime()
   // to ~132 per minute and the present-interval spread from 3.1 to 2.3 ms.
   Config::SetBase(Config::MAIN_RUSH_FRAME_PRESENTATION, false);
   Config::SetBase(Config::MAIN_SMOOTH_EARLY_PRESENTATION, true);
-  Config::SetBase(Config::MAIN_SYNC_ON_SKIP_IDLE, false);
+  // Keep upstream Dolphin's default (true): in dual-core mode, skipping a
+  // PowerPC idle loop without flushing the GPU FIFO advances VI past in-flight
+  // draw work (causing missed VBlanks and duplicate-XFB frame drops even while
+  // emulated speed reads 100%) and leaves BlockingLoop busy-spinning instead of
+  // sleeping between frames.
+  Config::SetBase(Config::MAIN_SYNC_ON_SKIP_IDLE, true);
   Config::SetBase(Config::MAIN_ACCURATE_FMADDS, false);
   Config::SetBase(Config::MAIN_ENABLE_CHEATS, false);
   Config::SetBase(Config::MAIN_OSD_MESSAGES, false);
@@ -638,16 +643,16 @@ void EnsureRuntime()
   // default Auto, the WebGPU presenter letterboxed a widescreen game into its
   // 4:3 backbuffer, which the 16:9 frame then stretched: bars plus distortion.
   Config::SetBase(Config::GFX_ASPECT_RATIO, AspectMode::Stretch);
-  // §28cx: ubershaders DISCRIMINATOR (May-30). The UBO const-index fix made the
-  // uber pixel shaders translate (fail 27->0) and 7195 draws execute, but the EFB
-  // is still all-zero (nz=0/max=0) => draws write nothing. Flip WebGPU back to
-  // specialized (Synchronous) to isolate: specialized shaders translate fine and
-  // previously got "characters appear" — if the EFB goes non-black here, the
-  // black is uber-specific (alpha-test discard / bpmem-konst UBO not uploaded in
-  // uber mode); if still black, it's a deeper scene-pass write issue.
+  // Compile specialized GX shaders asynchronously on dedicated background
+  // pthreads in WebGPU-Real mode (matching desktop Dolphin's Async Skip
+  // Drawing) so glslang + Naga translation never blocks the video pthread,
+  // FlushGpu(), CPU, or audio mixer on mid-game shader bursts. Utility/EFB/XFB
+  // shaders stay synchronous; non-WebGPU backends keep Synchronous + 0 threads.
+  const bool async_webgpu_shaders = (s_video_backend == "WebGPU-Real");
   Config::SetBase(Config::GFX_SHADER_COMPILATION_MODE,
-                  ShaderCompilationMode::Synchronous);
-  Config::SetBase(Config::GFX_SHADER_COMPILER_THREADS, 0);
+                  async_webgpu_shaders ? ShaderCompilationMode::AsynchronousSkipRendering
+                                       : ShaderCompilationMode::Synchronous);
+  Config::SetBase(Config::GFX_SHADER_COMPILER_THREADS, async_webgpu_shaders ? 2 : 0);
   Config::SetBase(Config::GFX_SHADER_PRECOMPILER_THREADS, 0);
   VideoBackendBase::ActivateBackend(s_video_backend);
 
