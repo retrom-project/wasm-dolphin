@@ -148,7 +148,7 @@ test('dual-core FIFO sync patch synchronizes GPReadEnable disable cleanly with s
   }
 });
 
-test('WASM SIMD128 texture hash and global SafeTextureCacheColorSamples=0 stay strictly generic', () => {
+test('WASM SIMD128 texture hash, SyncOnSkipIdle, and global SafeTextureCacheColorSamples=0 stay strictly generic', () => {
   const hashPatch = readFileSync(
     join(root, 'patches/dolphin-wasm/retrom/0004-retrom-wasm-simd128-texture-hash.patch'),
     'utf8'
@@ -161,6 +161,10 @@ test('WASM SIMD128 texture hash and global SafeTextureCacheColorSamples=0 stay s
   assert.match(hashPatch, /wasm_v128_load\(p \+ 48\)/);
   assert.match(hashPatch, /#if defined\(__wasm_simd128__\)\s*\n\+\s*s_texture_hash_func = &GetHash64_WasmSimd128;/);
   assert.match(coreSrc, /Config::SetBase\(Config::GFX_SAFE_TEXTURE_CACHE_COLOR_SAMPLES, 0\);/);
+  // Dual-core idle skipping must flush the GPU FIFO (matching upstream Dolphin's default)
+  // so VI does not race past in-flight GPU work and drop presented frames.
+  assert.match(coreSrc, /Config::SetBase\(Config::MAIN_SYNC_ON_SKIP_IDLE, true\);/);
+  assert.doesNotMatch(coreSrc, /Config::SetBase\(Config::MAIN_SYNC_ON_SKIP_IDLE, false\);/);
 
   for (const gameId of ['GM8E01', 'GSAE01', 'PZLE01', 'GXXE01', 'GALE01', 'G4QE01']) {
     assert.equal(hashPatch.includes(gameId), false, `hash patch must not branch on game ID ${gameId}`);
