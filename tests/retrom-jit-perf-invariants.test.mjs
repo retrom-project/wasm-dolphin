@@ -211,3 +211,53 @@ test('discio worker caps pre-warmed JIT warmup cleanly without raising shorter w
     'pre-warmed log message must accurately describe capping rather than skipping'
   );
 });
+
+test('WebGPU async shader translation and GX pipeline compilation stay thread-safe, utility-synchronous, and strictly generic', () => {
+  const asyncPatch = readFileSync(
+    join(root, 'patches/dolphin-wasm/retrom/0005-retrom-webgpu-async-shader-pipeline.patch'),
+    'utf8'
+  );
+  const coreSrc = readFileSync(join(root, 'core/upstream/dolphin_web_core.cpp'), 'utf8');
+  const workerSrc = readFileSync(join(root, 'src/upstream-discio-worker.js'), 'utf8');
+
+  // C++ patch invariants: background compiling enabled for WebGPU, Emscripten AsyncShaderCompiler
+  // gated on bSupportsBackgroundCompiling, thread-safe glslang init & error tracking, deferred
+  // video-thread-only cmd_stream emission, and WPL3 word-6 bit 1 GX usage flag.
+  assert.match(asyncPatch, /g_backend_info\.bSupportsBackgroundCompiling = true;/);
+  assert.match(asyncPatch, /if \(!g_backend_info\.bSupportsBackgroundCompiling\)\s*\n\+\s*return true;/);
+  assert.match(asyncPatch, /static std::mutex s_glslang_init_mutex;/);
+  assert.match(asyncPatch, /thread_local bool t_in_webgpu_async_compiler = false;/);
+  assert.match(asyncPatch, /bool translated = false;/);
+  assert.match(asyncPatch, /g_gfx->PrepareAsyncPipeline\(entry\.first\.get\(\)\);/);
+  assert.match(
+    asyncPatch,
+    /const u32 pcfg_flags = cull_all \| \(cfg\.usage == AbstractPipelineUsage::GX \? 0x2u : 0u\);/
+  );
+
+  // Runtime config: AsynchronousSkipRendering + 2 compiler threads strictly for WebGPU-Real.
+  assert.match(coreSrc, /const bool async_webgpu_shaders = \(s_video_backend == "WebGPU-Real"\);/);
+  assert.match(
+    coreSrc,
+    /Config::SetBase\(Config::GFX_SHADER_COMPILATION_MODE,\s*\n\s*async_webgpu_shaders \? ShaderCompilationMode::AsynchronousSkipRendering\s*\n\s*: ShaderCompilationMode::Synchronous\);/
+  );
+  assert.match(
+    coreSrc,
+    /Config::SetBase\(Config::GFX_SHADER_COMPILER_THREADS, async_webgpu_shaders \? 2 : 0\);/
+  );
+
+  // JS consumer: GX pipelines use createRenderPipelineAsync with WGPU_PIPELINE_PENDING sentinel;
+  // Utility pipelines remain synchronous; passPipePending handles bind-group sampling switches.
+  assert.match(workerSrc, /const WGPU_PIPELINE_PENDING = Symbol\("wgpu-pipeline-pending"\);/);
+  assert.match(workerSrc, /const pcfgFlags = u\[6\];\s*\n\s*const isGx = \(pcfgFlags & 2\) !== 0;/);
+  assert.match(
+    workerSrc,
+    /if \(tpl\.isGx && typeof renderGpu\.device\.createRenderPipelineAsync === "function"\)/
+  );
+  assert.match(workerSrc, /if \(pass && p === WGPU_PIPELINE_PENDING\)/);
+  assert.match(workerSrc, /if \(passHasPipe \|\| passPipePending\)/);
+
+  for (const gameId of ['GM8E01', 'GSAE01', 'PZLE01', 'GXXE01', 'GALE01', 'G4QE01']) {
+    assert.equal(asyncPatch.includes(gameId), false, `async shader patch must not branch on game ID ${gameId}`);
+    assert.equal(workerSrc.includes(gameId), false, `discio worker must not branch on game ID ${gameId}`);
+  }
+});
