@@ -13,6 +13,13 @@ import {
 } from './checkpoint.mjs';
 import { bindInput } from './input.mjs';
 import {
+  WIIMOTE_STATE_SLOT_COUNT,
+  WII_CONTROLLER_MODES,
+  bindWiiInput,
+  defaultWiimoteState,
+  writeWiimoteStateSnapshot,
+} from './wii-input.mjs';
+import {
   INPUT_STATE_SLOT_COUNT,
   writeInputStateSnapshot,
 } from '../src/input-transport.js';
@@ -91,6 +98,15 @@ export async function createRetromDolphin(options) {
   if (!['auto', 'webgpu', 'software'].includes(requestedRenderer)) {
     throw Error('DOLPHIN_RUNTIME_CONFIG_INVALID');
   }
+  const requestedSystem = targetOptions.system ?? 'gamecube';
+  if (!['gamecube', 'wii'].includes(requestedSystem)) {
+    throw Error('DOLPHIN_RUNTIME_CONFIG_INVALID');
+  }
+  const isWii = requestedSystem === 'wii';
+  const requestedWiiController = targetOptions.wiiController ?? 'wiimote-nunchuk';
+  if (isWii && !Object.hasOwn(WII_CONTROLLER_MODES, requestedWiiController)) {
+    throw Error('DOLPHIN_RUNTIME_CONFIG_INVALID');
+  }
 
   const webgpuAvailable = requestedRenderer === 'software' ? false : await hasWebGpuAdapter(win);
   if (requestedRenderer === 'webgpu' && !webgpuAvailable) {
@@ -100,7 +116,7 @@ export async function createRetromDolphin(options) {
 
   const canvas = options.target.ownerDocument.createElement('canvas');
   canvas.id = 'dolphinOutputCanvas';
-  canvas.setAttribute('aria-label', 'Dolphin Nintendo GameCube game');
+  canvas.setAttribute('aria-label', isWii ? 'Dolphin Nintendo Wii game' : 'Dolphin Nintendo GameCube game');
   canvas.width = 640;
   canvas.height = 480;
   canvas.tabIndex = 0;
@@ -132,8 +148,13 @@ export async function createRetromDolphin(options) {
   let legacyAudioPumpPending = false;
   let legacyNextPlayTime = 0;
   let inputGeneration = 0;
+  let wiimoteGeneration = 0;
   const inputStateSab = new SharedArrayBuffer(INPUT_STATE_SLOT_COUNT * Int32Array.BYTES_PER_ELEMENT);
   const inputStateView = new Int32Array(inputStateSab);
+  const wiimoteStateSab = isWii
+    ? new SharedArrayBuffer(WIIMOTE_STATE_SLOT_COUNT * Int32Array.BYTES_PER_ELEMENT)
+    : null;
+  const wiimoteStateView = wiimoteStateSab ? new Int32Array(wiimoteStateSab) : null;
   const reader = options.content.disc;
 
   const reportFailure = (error) => {
@@ -367,6 +388,16 @@ export async function createRetromDolphin(options) {
     });
   };
 
+  const sendWiimoteState = (state) => {
+    if (stopped || !worker || !wiimoteStateView) {
+      return;
+    }
+    wiimoteGeneration = ((wiimoteGeneration + 1) >>> 0) || 1;
+    const payload = { ...state, generation: wiimoteGeneration };
+    writeWiimoteStateSnapshot(wiimoteStateView, payload);
+    postWorkerOneWay('setWiimoteState', payload);
+  };
+
   try {
     if (options.signal?.aborted) {
       throw Error('DOLPHIN_RUNTIME_EXITED');
@@ -458,6 +489,7 @@ export async function createRetromDolphin(options) {
       wgpuReplayPump: useWebGpu,
       wgpuDiagnosticQuiet: true,
       inputStateSab,
+      wiimoteStateSab,
     });
 
     if (stopped || options.signal?.aborted) {
@@ -465,12 +497,17 @@ export async function createRetromDolphin(options) {
     }
 
     const gcFiles = [];
+    const wiiFiles = [];
     const gcTransfer = [];
     if (restored) {
       for (const [path, bytes] of restored.entries()) {
         if (path.startsWith('gc/')) {
           const ab = bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength);
           gcFiles.push({ path, bytes: ab });
+          gcTransfer.push(ab);
+        } else if (path.startsWith('wii/')) {
+          const ab = bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength);
+          wiiFiles.push({ path, bytes: ab });
           gcTransfer.push(ab);
         }
       }
@@ -483,6 +520,8 @@ export async function createRetromDolphin(options) {
         sizeBytes: options.disc.sizeBytes,
         name: `disc.${extension}`,
         gcFiles,
+        wiiFiles,
+        initialWiimoteState: isWii ? defaultWiimoteState(requestedWiiController) : null,
       },
       gcTransfer
     );
@@ -537,7 +576,9 @@ export async function createRetromDolphin(options) {
       throw Error('DOLPHIN_RUNTIME_EXITED');
     }
 
-    input = bindInput(sendInputState, canvas, win, unlockAudio);
+    input = isWii
+      ? bindWiiInput(sendWiimoteState, canvas, win, requestedWiiController, unlockAudio)
+      : bindInput(sendInputState, canvas, win, unlockAudio);
     canvas.focus();
   } catch (error) {
     await stop();
@@ -593,6 +634,9 @@ export async function createRetromDolphin(options) {
         const files = new Map();
         files.set('state.sav', new Uint8Array(captured.stateBytes));
         for (const entry of captured.gcFiles ?? []) {
+          files.set(entry.path, new Uint8Array(entry.bytes));
+        }
+        for (const entry of captured.wiiFiles ?? []) {
           files.set(entry.path, new Uint8Array(entry.bytes));
         }
         return encodeCheckpoint(files, options.disc.sha256);

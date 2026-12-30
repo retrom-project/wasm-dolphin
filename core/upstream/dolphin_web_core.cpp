@@ -22,6 +22,8 @@
 #include "Common/FileUtil.h"
 #include "Common/HookableEvent.h"
 #include "Common/Logging/LogManager.h"
+#include "Common/MathUtil.h"
+#include "Common/Matrix.h"
 #include "Common/MsgHandler.h"
 #include "Common/WindowSystemInfo.h"
 
@@ -29,6 +31,8 @@
 #include "Core/BootManager.h"
 #include "Core/Config/GraphicsSettings.h"
 #include "Core/Config/MainSettings.h"
+#include "Core/Config/SYSCONFSettings.h"
+#include "Core/Config/WiimoteSettings.h"
 #include "Core/ConfigLoaders/BaseConfigLoader.h"
 #include "Core/ConfigManager.h"
 #include "Core/Core.h"
@@ -39,6 +43,13 @@
 #include "Core/HW/GCKeyboard.h"
 #include "Core/HW/GCPad.h"
 #include "Core/HW/SystemTimers.h"
+#include "Core/HW/Wiimote.h"
+#include "Core/HW/WiimoteEmu/Camera.h"
+#include "Core/HW/WiimoteEmu/DesiredWiimoteState.h"
+#include "Core/HW/WiimoteEmu/Dynamics.h"
+#include "Core/HW/WiimoteEmu/Extension/Classic.h"
+#include "Core/HW/WiimoteEmu/Extension/Nunchuk.h"
+#include "Core/HW/WiimoteEmu/WiimoteEmu.h"
 #include "Core/Host.h"
 #include "Core/PowerPC/PowerPC.h"
 #include "Core/State.h"
@@ -490,6 +501,96 @@ std::atomic<std::uint32_t> s_last_loaded_checkpoint_generation{0};
 std::atomic<int> s_save_state_op_status{0};
 std::atomic<int> s_load_state_op_status{0};
 
+constexpr int WIIMOTE_MODE_DISABLED = 0;
+constexpr int WIIMOTE_MODE_NUNCHUK = 1;
+constexpr int WIIMOTE_MODE_UPRIGHT = 2;
+constexpr int WIIMOTE_MODE_SIDEWAYS = 3;
+constexpr int WIIMOTE_MODE_CLASSIC = 4;
+constexpr int WIIMOTE_MODE_MOTIONPLUS_NUNCHUK = 5;
+
+constexpr std::uint32_t WII_BTN_A = 1u << 0;
+constexpr std::uint32_t WII_BTN_B = 1u << 1;
+constexpr std::uint32_t WII_BTN_ONE = 1u << 2;
+constexpr std::uint32_t WII_BTN_TWO = 1u << 3;
+constexpr std::uint32_t WII_BTN_MINUS = 1u << 4;
+constexpr std::uint32_t WII_BTN_PLUS = 1u << 5;
+constexpr std::uint32_t WII_BTN_HOME = 1u << 6;
+constexpr std::uint32_t WII_BTN_UP = 1u << 7;
+constexpr std::uint32_t WII_BTN_DOWN = 1u << 8;
+constexpr std::uint32_t WII_BTN_LEFT = 1u << 9;
+constexpr std::uint32_t WII_BTN_RIGHT = 1u << 10;
+constexpr std::uint32_t WII_BTN_SHAKE = 1u << 11;
+constexpr std::uint32_t WII_BTN_NUNCHUK_C = 1u << 12;
+constexpr std::uint32_t WII_BTN_NUNCHUK_Z = 1u << 13;
+constexpr std::uint32_t WII_BTN_NUNCHUK_SHAKE = 1u << 14;
+
+constexpr std::uint32_t CLASSIC_BTN_A = 1u << 0;
+constexpr std::uint32_t CLASSIC_BTN_B = 1u << 1;
+constexpr std::uint32_t CLASSIC_BTN_X = 1u << 2;
+constexpr std::uint32_t CLASSIC_BTN_Y = 1u << 3;
+constexpr std::uint32_t CLASSIC_BTN_L = 1u << 4;
+constexpr std::uint32_t CLASSIC_BTN_R = 1u << 5;
+constexpr std::uint32_t CLASSIC_BTN_ZL = 1u << 6;
+constexpr std::uint32_t CLASSIC_BTN_ZR = 1u << 7;
+constexpr std::uint32_t CLASSIC_BTN_MINUS = 1u << 8;
+constexpr std::uint32_t CLASSIC_BTN_PLUS = 1u << 9;
+constexpr std::uint32_t CLASSIC_BTN_HOME = 1u << 10;
+constexpr std::uint32_t CLASSIC_BTN_UP = 1u << 11;
+constexpr std::uint32_t CLASSIC_BTN_DOWN = 1u << 12;
+constexpr std::uint32_t CLASSIC_BTN_LEFT = 1u << 13;
+constexpr std::uint32_t CLASSIC_BTN_RIGHT = 1u << 14;
+
+struct WiimoteInputSnapshot
+{
+  int mode = WIIMOTE_MODE_DISABLED;
+  std::uint32_t buttons = 0;
+  int ir_x_q12 = 0;
+  int ir_y_q12 = 0;
+  int ir_visible = 1;
+  std::uint8_t nunchuk_x = WiimoteEmu::Nunchuk::STICK_CENTER;
+  std::uint8_t nunchuk_y = WiimoteEmu::Nunchuk::STICK_CENTER;
+  std::uint32_t ext_buttons = 0;
+  std::uint8_t classic_lx = WiimoteEmu::Classic::LEFT_STICK_CENTER;
+  std::uint8_t classic_ly = WiimoteEmu::Classic::LEFT_STICK_CENTER;
+  std::uint8_t classic_rx = WiimoteEmu::Classic::RIGHT_STICK_CENTER;
+  std::uint8_t classic_ry = WiimoteEmu::Classic::RIGHT_STICK_CENTER;
+  std::uint8_t classic_lt = 0;
+  std::uint8_t classic_rt = 0;
+  std::uint32_t generation = 0;
+};
+
+std::mutex s_wiimote_state_mutex;
+WiimoteInputSnapshot s_wiimote_state{};
+std::atomic<std::uint32_t> s_wiimote_shake_tick{0};
+
+WiimoteCommon::ButtonData MapWiimoteButtons(const WiimoteInputSnapshot& input)
+{
+  WiimoteCommon::ButtonData out{};
+  const std::uint32_t b = input.buttons;
+  out.a = (b & WII_BTN_A) ? 1 : 0;
+  out.b = (b & WII_BTN_B) ? 1 : 0;
+  out.one = (b & WII_BTN_ONE) ? 1 : 0;
+  out.two = (b & WII_BTN_TWO) ? 1 : 0;
+  out.minus = (b & WII_BTN_MINUS) ? 1 : 0;
+  out.plus = (b & WII_BTN_PLUS) ? 1 : 0;
+  out.home = (b & WII_BTN_HOME) ? 1 : 0;
+  if (input.mode == WIIMOTE_MODE_SIDEWAYS)
+  {
+    out.right = (b & WII_BTN_UP) ? 1 : 0;
+    out.left = (b & WII_BTN_DOWN) ? 1 : 0;
+    out.up = (b & WII_BTN_LEFT) ? 1 : 0;
+    out.down = (b & WII_BTN_RIGHT) ? 1 : 0;
+  }
+  else
+  {
+    out.up = (b & WII_BTN_UP) ? 1 : 0;
+    out.down = (b & WII_BTN_DOWN) ? 1 : 0;
+    out.left = (b & WII_BTN_LEFT) ? 1 : 0;
+    out.right = (b & WII_BTN_RIGHT) ? 1 : 0;
+  }
+  return out;
+}
+
 bool BrowserMsgHandler(const char* caption, const char* text, bool yes_no, Common::MsgType style)
 {
   (void)yes_no;
@@ -644,16 +745,26 @@ void EnsureRuntime()
   // 4:3 backbuffer, which the 16:9 frame then stretched: bars plus distortion.
   Config::SetBase(Config::GFX_ASPECT_RATIO, AspectMode::Stretch);
   // Compile specialized GX shaders asynchronously on dedicated background
-  // pthreads in WebGPU-Real mode (matching desktop Dolphin's Async Skip
-  // Drawing) so glslang + Naga translation never blocks the video pthread,
-  // FlushGpu(), CPU, or audio mixer on mid-game shader bursts. Utility/EFB/XFB
-  // shaders stay synchronous; non-WebGPU backends keep Synchronous + 0 threads.
-  const bool async_webgpu_shaders = (s_video_backend == "WebGPU-Real");
+  // pthreads in WebGPU mode (matching desktop Dolphin's Async Skip Drawing)
+  // so glslang + Naga translation never blocks the video pthread, FlushGpu(),
+  // CPU, or audio mixer on mid-game shader bursts. Utility/EFB/XFB shaders
+  // stay synchronous; non-WebGPU backends keep Synchronous + 0 threads.
+  // Note: SetVideoBackend("WebGPU-Real") normalizes s_video_backend to "WebGPU".
+  const bool async_webgpu_shaders = (s_video_backend == "WebGPU");
   Config::SetBase(Config::GFX_SHADER_COMPILATION_MODE,
                   async_webgpu_shaders ? ShaderCompilationMode::AsynchronousSkipRendering
                                        : ShaderCompilationMode::Synchronous);
   Config::SetBase(Config::GFX_SHADER_COMPILER_THREADS, async_webgpu_shaders ? 2 : 0);
   Config::SetBase(Config::GFX_SHADER_PRECOMPILER_THREADS, 0);
+  Config::SetBase(Config::WIIMOTE_1_SOURCE, WiimoteSource::Emulated);
+  Config::SetBase(Config::WIIMOTE_2_SOURCE, WiimoteSource::None);
+  Config::SetBase(Config::WIIMOTE_3_SOURCE, WiimoteSource::None);
+  Config::SetBase(Config::WIIMOTE_4_SOURCE, WiimoteSource::None);
+  Config::SetBase(Config::SYSCONF_WIDESCREEN, true);
+  Config::SetBase(Config::SYSCONF_PROGRESSIVE_SCAN, true);
+  Config::SetBase(Config::SYSCONF_PAL60, true);
+  Config::SetBase(Config::SYSCONF_SENSOR_BAR_POSITION, 1u);
+  Config::SetBase(Config::MAIN_WIIMOTE_ENABLE_SPEAKER, false);
   VideoBackendBase::ActivateBackend(s_video_backend);
 
   if (!g_controller_interface.IsInit())
@@ -666,6 +777,7 @@ void EnsureRuntime()
   Pad::Initialize();
   Pad::InitializeGBA();
   Keyboard::Initialize();
+  Wiimote::Initialize(Wiimote::InitializeMode::DO_NOT_WAIT_FOR_WIIMOTES);
 
   // §27 savestate-load backend resync. Probe evidence: after
   // State::Load the WebGPU command-ring producer (the dual-core GPU
@@ -939,6 +1051,176 @@ int SetEmulationSpeed(float factor)
 int SetFastSoftwareRaster(int mode)
 {
   DolphinWeb_SetFastSoftwareRaster(mode < 0 ? 0 : mode > 3 ? 3 : mode);
+  return 1;
+}
+
+#ifdef __EMSCRIPTEN__
+EMSCRIPTEN_KEEPALIVE
+#endif
+void SetWiimoteState(int mode, std::uint32_t buttons, int ir_x_q12, int ir_y_q12, int ir_visible,
+                     int nunchuk_x, int nunchuk_y, std::uint32_t ext_buttons, int classic_lx,
+                     int classic_ly, int classic_rx, int classic_ry, int classic_lt, int classic_rt,
+                     std::uint32_t generation)
+{
+  WiimoteInputSnapshot next{};
+  next.mode = std::clamp(mode, WIIMOTE_MODE_DISABLED, WIIMOTE_MODE_MOTIONPLUS_NUNCHUK);
+  next.buttons = buttons;
+  next.ir_x_q12 = std::clamp(ir_x_q12, -4096, 4096);
+  next.ir_y_q12 = std::clamp(ir_y_q12, -4096, 4096);
+  next.ir_visible = ir_visible != 0 ? 1 : 0;
+  next.nunchuk_x = ClampPadByte(nunchuk_x);
+  next.nunchuk_y = ClampPadByte(nunchuk_y);
+  next.ext_buttons = ext_buttons;
+  next.classic_lx = static_cast<std::uint8_t>(std::clamp(classic_lx, 0, 63));
+  next.classic_ly = static_cast<std::uint8_t>(std::clamp(classic_ly, 0, 63));
+  next.classic_rx = static_cast<std::uint8_t>(std::clamp(classic_rx, 0, 31));
+  next.classic_ry = static_cast<std::uint8_t>(std::clamp(classic_ry, 0, 31));
+  next.classic_lt = static_cast<std::uint8_t>(std::clamp(classic_lt, 0, 31));
+  next.classic_rt = static_cast<std::uint8_t>(std::clamp(classic_rt, 0, 31));
+  next.generation = generation;
+  const std::lock_guard<std::mutex> lock(s_wiimote_state_mutex);
+  s_wiimote_state = next;
+}
+
+int DolphinWeb_GetWiimoteButtons(unsigned int index, WiimoteCommon::ButtonData* buttons)
+{
+  if (index != 0 || !buttons)
+    return 0;
+  WiimoteInputSnapshot input;
+  {
+    const std::lock_guard<std::mutex> lock(s_wiimote_state_mutex);
+    input = s_wiimote_state;
+  }
+  if (input.mode == WIIMOTE_MODE_DISABLED)
+    return 0;
+  *buttons = MapWiimoteButtons(input);
+  return 1;
+}
+
+int DolphinWeb_BuildWiimoteDesiredState(unsigned int index,
+                                        WiimoteEmu::DesiredWiimoteState* target_state,
+                                        int sensor_bar_enabled)
+{
+  if (index != 0 || !target_state)
+    return 0;
+  WiimoteInputSnapshot input;
+  {
+    const std::lock_guard<std::mutex> lock(s_wiimote_state_mutex);
+    input = s_wiimote_state;
+  }
+  if (input.mode == WIIMOTE_MODE_DISABLED)
+    return 0;
+
+  target_state->buttons = MapWiimoteButtons(input);
+
+  const std::uint32_t tick = s_wiimote_shake_tick.fetch_add(1, std::memory_order_relaxed);
+  Common::Vec3 accel{0.f, 0.f, static_cast<float>(WiimoteEmu::GRAVITY_ACCELERATION)};
+  if (input.buttons & WII_BTN_SHAKE)
+  {
+    // 6Hz oscillation at 200Hz poll rate produces ~3g peak shake without
+    // drifting away from neutral gravity.
+    const float phase = static_cast<float>(tick) * (static_cast<float>(MathUtil::TAU) * 6.0f / 200.0f);
+    accel.x += std::sin(phase) * 28.0f;
+    accel.y += std::sin(phase * 1.3f) * 20.0f;
+    accel.z += std::cos(phase) * 28.0f;
+  }
+  target_state->acceleration = WiimoteEmu::ConvertAccelData(
+      accel, WiimoteEmu::Wiimote::ACCEL_ZERO_G << 2, WiimoteEmu::Wiimote::ACCEL_ONE_G << 2);
+
+  if (sensor_bar_enabled && input.ir_visible)
+  {
+    constexpr float NEUTRAL_DISTANCE = 2.0f;
+    constexpr float YAW_HALF = 12.5f * static_cast<float>(MathUtil::TAU) / 360.0f;
+    constexpr float PITCH_HALF = 10.0f * static_cast<float>(MathUtil::TAU) / 360.0f;
+    const bool sensor_bar_on_top = Config::Get(Config::SYSCONF_SENSOR_BAR_POSITION) != 0;
+    const float height = 0.1f * (sensor_bar_on_top ? 1.0f : -1.0f);
+    const float cursor_x = static_cast<float>(input.ir_x_q12) / 4096.0f;
+    const float cursor_y = static_cast<float>(input.ir_y_q12) / 4096.0f;
+    const Common::Vec3 point_pos{0.0f, NEUTRAL_DISTANCE, -height};
+    const Common::Vec3 point_angle{PITCH_HALF * -cursor_y, 0.0f, YAW_HALF * -cursor_x};
+    const Common::Matrix44 transform =
+        Common::Matrix44::FromMatrix33(WiimoteEmu::GetRotationalMatrix(-point_angle)) *
+        Common::Matrix44::Translate(-point_pos);
+    target_state->camera_points = WiimoteEmu::CameraLogic::GetCameraPoints(
+        transform, Common::Vec2(WiimoteEmu::CameraLogic::CAMERA_FOV_X,
+                                WiimoteEmu::CameraLogic::CAMERA_FOV_Y));
+  }
+  else
+  {
+    target_state->camera_points = WiimoteEmu::DesiredWiimoteState::DEFAULT_CAMERA;
+  }
+
+  if (input.mode == WIIMOTE_MODE_MOTIONPLUS_NUNCHUK)
+  {
+    Common::Vec3 ang_vel{0.f, 0.f, 0.f};
+    if (input.buttons & WII_BTN_SHAKE)
+    {
+      const float phase = static_cast<float>(tick) * (static_cast<float>(MathUtil::TAU) * 6.0f / 200.0f);
+      ang_vel.x = std::cos(phase) * 8.0f;
+      ang_vel.z = std::sin(phase) * 8.0f;
+    }
+    target_state->motion_plus = WiimoteEmu::MotionPlus::GetGyroscopeData(ang_vel);
+  }
+  else
+  {
+    target_state->motion_plus = std::nullopt;
+  }
+
+  if (input.mode == WIIMOTE_MODE_NUNCHUK || input.mode == WIIMOTE_MODE_MOTIONPLUS_NUNCHUK)
+  {
+    WiimoteEmu::Nunchuk::DataFormat nc{};
+    nc.jx = input.nunchuk_x;
+    nc.jy = input.nunchuk_y;
+    u8 nc_btn = 0;
+    if (input.buttons & WII_BTN_NUNCHUK_C)
+      nc_btn |= WiimoteEmu::Nunchuk::BUTTON_C;
+    if (input.buttons & WII_BTN_NUNCHUK_Z)
+      nc_btn |= WiimoteEmu::Nunchuk::BUTTON_Z;
+    nc.SetButtons(nc_btn);
+    Common::Vec3 nc_accel{0.f, 0.f, static_cast<float>(WiimoteEmu::GRAVITY_ACCELERATION)};
+    if (input.buttons & WII_BTN_NUNCHUK_SHAKE)
+    {
+      const float phase = static_cast<float>(tick) * (static_cast<float>(MathUtil::TAU) * 6.0f / 200.0f);
+      nc_accel.x += std::sin(phase) * 26.0f;
+      nc_accel.z += std::cos(phase) * 26.0f;
+    }
+    const auto nc_acc = WiimoteEmu::ConvertAccelData(
+        nc_accel, WiimoteEmu::Nunchuk::ACCEL_ZERO_G << 2, WiimoteEmu::Nunchuk::ACCEL_ONE_G << 2);
+    nc.SetAccel(nc_acc.value);
+    target_state->extension.data = nc;
+  }
+  else if (input.mode == WIIMOTE_MODE_CLASSIC)
+  {
+    WiimoteEmu::Classic::DataFormat cc{};
+    cc.SetLeftStick({input.classic_lx, input.classic_ly});
+    cc.SetRightStick({input.classic_rx, input.classic_ry});
+    cc.SetLeftTrigger(input.classic_lt);
+    cc.SetRightTrigger(input.classic_rt);
+    u16 cbtn = 0;
+    const std::uint32_t eb = input.ext_buttons;
+    if (eb & CLASSIC_BTN_A) cbtn |= WiimoteEmu::Classic::BUTTON_A;
+    if (eb & CLASSIC_BTN_B) cbtn |= WiimoteEmu::Classic::BUTTON_B;
+    if (eb & CLASSIC_BTN_X) cbtn |= WiimoteEmu::Classic::BUTTON_X;
+    if (eb & CLASSIC_BTN_Y) cbtn |= WiimoteEmu::Classic::BUTTON_Y;
+    if (eb & CLASSIC_BTN_L) cbtn |= WiimoteEmu::Classic::TRIGGER_L;
+    if (eb & CLASSIC_BTN_R) cbtn |= WiimoteEmu::Classic::TRIGGER_R;
+    if (eb & CLASSIC_BTN_ZL) cbtn |= WiimoteEmu::Classic::BUTTON_ZL;
+    if (eb & CLASSIC_BTN_ZR) cbtn |= WiimoteEmu::Classic::BUTTON_ZR;
+    if (eb & CLASSIC_BTN_MINUS) cbtn |= WiimoteEmu::Classic::BUTTON_MINUS;
+    if (eb & CLASSIC_BTN_PLUS) cbtn |= WiimoteEmu::Classic::BUTTON_PLUS;
+    if (eb & CLASSIC_BTN_HOME) cbtn |= WiimoteEmu::Classic::BUTTON_HOME;
+    if (eb & CLASSIC_BTN_UP) cbtn |= WiimoteEmu::Classic::PAD_UP;
+    if (eb & CLASSIC_BTN_DOWN) cbtn |= WiimoteEmu::Classic::PAD_DOWN;
+    if (eb & CLASSIC_BTN_LEFT) cbtn |= WiimoteEmu::Classic::PAD_LEFT;
+    if (eb & CLASSIC_BTN_RIGHT) cbtn |= WiimoteEmu::Classic::PAD_RIGHT;
+    cc.SetButtons(cbtn);
+    target_state->extension.data = cc;
+  }
+  else
+  {
+    target_state->extension.data = std::monostate{};
+  }
+
   return 1;
 }
 

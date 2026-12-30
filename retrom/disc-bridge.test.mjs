@@ -12,6 +12,8 @@ import {
 
 test('detectDiscExtension identifies GC formats strictly from magic bytes', () => {
   assert.equal(detectDiscExtension(new Uint8Array([0x01, 0xc0, 0x0b, 0xb1])), 'gcz');
+  assert.equal(detectDiscExtension(new Uint8Array([0x57, 0x42, 0x46, 0x53])), 'wbfs');
+  assert.equal(detectDiscExtension(new Uint8Array([0x00, 0x00, 0x00, 0x20, 0x49, 0x73, 0x00, 0x00])), 'wad');
   assert.equal(detectDiscExtension(new Uint8Array([0x52, 0x56, 0x5a, 0x01])), 'rvz');
   assert.equal(detectDiscExtension(new Uint8Array([0x57, 0x49, 0x41, 0x01])), 'wia');
   assert.equal(detectDiscExtension(new Uint8Array([0x43, 0x49, 0x53, 0x4f])), 'ciso');

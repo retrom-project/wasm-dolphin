@@ -32,8 +32,8 @@ export const E_CANCELLED = -5;
 const FALLBACK_POLL_MS = 2;
 
 /**
- * Detect Dolphin-supported GameCube disc/executable extension strictly from
- * file header magic bytes (no reliance on host filenames).
+ * Detect Dolphin-supported GameCube/Wii disc, WAD, or executable extension
+ * strictly from file header magic bytes (no reliance on host filenames).
  */
 export function detectDiscExtension(header) {
   if (!(header instanceof Uint8Array)) {
@@ -43,6 +43,10 @@ export function detectDiscExtension(header) {
     // ELF: 0x7F 'E' 'L' 'F'
     if (header[0] === 0x7f && header[1] === 0x45 && header[2] === 0x4c && header[3] === 0x46) {
       return 'elf';
+    }
+    // WBFS: 'W' 'B' 'F' 'S'
+    if (header[0] === 0x57 && header[1] === 0x42 && header[2] === 0x46 && header[3] === 0x53) {
+      return 'wbfs';
     }
     // RVZ: 'R' 'V' 'Z' 0x01
     if (header[0] === 0x52 && header[1] === 0x56 && header[2] === 0x5a && header[3] === 0x01) {
@@ -60,6 +64,14 @@ export function detectDiscExtension(header) {
     if (header[0] === 0x43 && header[1] === 0x49 && header[2] === 0x53 && header[3] === 0x4f) {
       return 'ciso';
     }
+  }
+  // Wii WAD: header size 0x00000020 followed by 'Is', 'ib', or 'Bk'
+  if (header.byteLength >= 8 &&
+      header[0] === 0x00 && header[1] === 0x00 && header[2] === 0x00 && header[3] === 0x20 &&
+      ((header[4] === 0x49 && header[5] === 0x73) ||
+       (header[4] === 0x69 && header[5] === 0x62) ||
+       (header[4] === 0x42 && header[5] === 0x6b))) {
+    return 'wad';
   }
   // Standard GameCube disc magic at 0x1C: 0xC2339F3D (big-endian)
   if (header.byteLength >= 0x20 &&

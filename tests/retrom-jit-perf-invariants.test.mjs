@@ -234,8 +234,10 @@ test('WebGPU async shader translation and GX pipeline compilation stay thread-sa
     /const u32 pcfg_flags = cull_all \| \(cfg\.usage == AbstractPipelineUsage::GX \? 0x2u : 0u\);/
   );
 
-  // Runtime config: AsynchronousSkipRendering + 2 compiler threads strictly for WebGPU-Real.
-  assert.match(coreSrc, /const bool async_webgpu_shaders = \(s_video_backend == "WebGPU-Real"\);/);
+  // Runtime config: SetVideoBackend("WebGPU-Real") normalizes s_video_backend to "WebGPU",
+  // and EnsureRuntime enables AsynchronousSkipRendering + 2 compiler threads strictly for "WebGPU".
+  assert.match(coreSrc, /if \(requested == "WebGPU-Real"\)\s*\n\s*\{\s*\n\s*s_video_backend = "WebGPU";/);
+  assert.match(coreSrc, /const bool async_webgpu_shaders = \(s_video_backend == "WebGPU"\);/);
   assert.match(
     coreSrc,
     /Config::SetBase\(Config::GFX_SHADER_COMPILATION_MODE,\s*\n\s*async_webgpu_shaders \? ShaderCompilationMode::AsynchronousSkipRendering\s*\n\s*: ShaderCompilationMode::Synchronous\);/
