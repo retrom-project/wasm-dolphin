@@ -473,6 +473,60 @@ int main() {
     DumpHex("PSQ_X", mod);
   }
 
+  // 5) Wii MEM2 (exram_base != 0): single block using WasmFpAddressCache followed immediately
+  // by a CFG region using both the same base GPR (r3) and the borrowed spare GPR local (r0).
+  // A leaked s_fp_state_locals.addresses.bases[3].local would clobber live r0 inside CFG!
+  {
+    s_dolphin_web_disable_mask.store(0);
+    WasmStateLayout wii_layout = layout;
+    wii_layout.exram_base = 0x20000u;
+    wii_layout.exram_size_real = 0x10000u;
+
+    // 5a: Single block with two lfs off r3 (r0 unused -> WasmFpAddressCache borrows local 8 = r0)
+    const u32 lfs_f1_0_r3 = (48u << 26) | (1u << 21) | (3u << 16) | 0u;
+    const u32 lfs_f2_4_r3 = (48u << 26) | (2u << 21) | (3u << 16) | 4u;
+    std::vector<PPCAnalyst::CodeOp> single_ops = {
+      MakeOp(lfs_f1_0_r3, 0x80005000u, &kFpLsOp, BitSet32{3}, {}),
+      MakeOp(lfs_f2_4_r3, 0x80005004u, &kFpLsOp, BitSet32{3}, {}),
+    };
+    auto single_mod = BuildWasmCachedInterpreterBlock(single_ops, wii_layout, 0x80005008u, true, false, false);
+    if (single_mod.empty()) return 15;
+
+    // 5b: 2-block CFG region that uses r3 for lfs AND keeps live r0 across the lfs into r5.
+    WasmCfgRegionPlan cfg{};
+    cfg.has_cycle = false;
+    cfg.needs_dispatch_table = false;
+    cfg.perfmon_off = true;
+    WasmCfgBlock cb0{};
+    cb0.start_pc = 0x80005100u;
+    cb0.term_kind = WasmCfgBlock::TermKind::Fallthrough;
+    cb0.fall_idx = 1;
+    cb0.fall_pc = 0x80005108u;
+    cb0.cycles = 2;
+    // lfs f1, 0(r3)
+    cb0.ops.push_back(MakeOp(lfs_f1_0_r3, 0x80005100u, &kFpLsOp, BitSet32{3}, {}));
+    // or r5, r0, r0 -> (31<<26)|(0<<21)|(5<<16)|(0<<11)|(444<<1)
+    cb0.ops.push_back(MakeOp((31u << 26) | (0u << 21) | (5u << 16) | (0u << 11) | (444u << 1),
+                             0x80005104u, &kIntOp, BitSet32{0}, BitSet32{5}));
+
+    WasmCfgBlock cb1{};
+    cb1.start_pc = 0x80005108u;
+    cb1.term_kind = WasmCfgBlock::TermKind::B;
+    cb1.taken_idx = -1;
+    cb1.taken_pc = 0x80005120u;
+    cb1.cycles = 2;
+    // lfs f2, 4(r3)
+    cb1.ops.push_back(MakeOp(lfs_f2_4_r3, 0x80005108u, &kFpLsOp, BitSet32{3}, {}));
+    // b +0x14
+    cb1.ops.push_back(MakeOp(0x48000014u, 0x8000510cu, &kIntOp, {}, {}, true));
+
+    cfg.blocks.push_back(std::move(cb0));
+    cfg.blocks.push_back(std::move(cb1));
+    auto cfg_mod = BuildWasmCfgRegionModule(cfg, wii_layout);
+    if (cfg_mod.empty()) return 16;
+    DumpHex("WII_MEM2_CFG_FP", cfg_mod);
+  }
+
   return 0;
 }
 `;
@@ -636,6 +690,27 @@ int main() {
       assert.equal(dv.getUint8(RAM + 0x709), 255);
       assert.equal(dv.getUint32(GPR(3), true), 0x80000608);
       assert.equal(dv.getUint32(GPR(5), true), 0x80000708);
+    }
+
+    // --- 5. Verify Wii MEM2 CFG region does not inherit leaked WasmFpAddressCache locals ---
+    {
+      const EXRAM = 0x20000;
+      u8.fill(0, 0, 0x1500);
+      const fn = makeTestInstance(modules.WII_MEM2_CFG_FP, memory);
+      dv.setUint32(MSR, 0x00002000, true); // MSR.FP = 1, LE = 0
+      dv.setUint32(GPR(0), 0x90001234, true); // live r0 must NOT be clobbered by leaked bases[3].local
+      dv.setUint32(GPR(3), 0x90000100, true); // MEM2 address
+      dv.setUint32(GPR(5), 0, true);
+      dv.setInt32(DC, 100, true);
+      dv.setUint32(EXC, 0, true);
+      dv.setFloat32(EXRAM + 0x100, 3.25, false);
+      dv.setFloat32(EXRAM + 0x104, -6.5, false);
+      assert.equal(fn(0), 0);
+      assert.equal(dv.getFloat64(PS(1, 0), true), 3.25, "CFG lfs from Wii MEM2 loads f1");
+      assert.equal(dv.getFloat64(PS(2, 0), true), -6.5, "CFG lfs from Wii MEM2 loads f2");
+      assert.equal(dv.getUint32(GPR(0), true), 0x90001234, "live r0 preserved across CFG lfs");
+      assert.equal(dv.getUint32(GPR(5), true), 0x90001234, "r5 copied intact live r0 (not masked FP offset)");
+      assert.equal(dv.getUint32(NPC, true), 0x80005120);
     }
   }
 );

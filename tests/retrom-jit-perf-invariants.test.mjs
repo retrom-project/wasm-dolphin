@@ -78,10 +78,14 @@ test('retrom PPC WASM JIT perf overlay preserves safety invariants and stays str
   assert.match(patch, /raw_blocks\[i\]\.taken_idx != raw_blocks\[i\]\.fall_idx/);
   assert.match(patch, /spr == SPR_MMCR0 \|\| spr == SPR_MMCR1/);
 
-  // Extended CFG instruction safety: OPCD 19 bclr uses BO_2/BI_2/LK_3; lmw/stmw track RD/RS..31.
+  // Extended CFG instruction safety: OPCD 19 bclr uses BO_2/BI_2/LK_3; lmw/stmw track RD/RS..31;
+  // WasmFpAddressCache resets across CFG entry/abort/exit and single-block abort/exit so Wii MEM2
+  // EmitFpRamPaths never clobbers live GPR locals with borrowed slots from a prior block.
   assert.match(patch, /\(inst\.BO_2 & \(BO_DONT_CHECK_CONDITION \| BO_DONT_DECREMENT_FLAG\)\)/);
   assert.match(patch, /if \(op\.inst\.OPCD == 46 \|\| op\.inst\.OPCD == 47\)/);
   assert.match(patch, /const u32 first_r = op\.inst\.OPCD == 46 \? op\.inst\.RD : op\.inst\.RS;/);
+  const addrResets = patch.match(/\+\s*s_fp_state_locals\.addresses = \{\};/g) ?? [];
+  assert.ok(addrResets.length >= 5, `expected >= 5 s_fp_state_locals.addresses resets in 0002, got ${addrResets.length}`);
 
   // Direct-to-batch & 3-tier hot tables clear cleanly on Init() and ResetWasmBatches(), and
   // consume-once raw_pc_targets + prebatch_raw_seen verify 64-bit content hash and bound size.
