@@ -503,10 +503,11 @@ std::atomic<int> s_load_state_op_status{0};
 
 constexpr int WIIMOTE_MODE_DISABLED = 0;
 constexpr int WIIMOTE_MODE_NUNCHUK = 1;
-constexpr int WIIMOTE_MODE_UPRIGHT = 2;
+[[maybe_unused]] constexpr int WIIMOTE_MODE_UPRIGHT = 2;
 constexpr int WIIMOTE_MODE_SIDEWAYS = 3;
 constexpr int WIIMOTE_MODE_CLASSIC = 4;
 constexpr int WIIMOTE_MODE_MOTIONPLUS_NUNCHUK = 5;
+constexpr int WIIMOTE_MODE_NUNCHUK_MOTION = 6;
 
 constexpr std::uint32_t WII_BTN_A = 1u << 0;
 constexpr std::uint32_t WII_BTN_B = 1u << 1;
@@ -556,12 +557,19 @@ struct WiimoteInputSnapshot
   std::uint8_t classic_ry = WiimoteEmu::Classic::RIGHT_STICK_CENTER;
   std::uint8_t classic_lt = 0;
   std::uint8_t classic_rt = 0;
+  int wiimote_tilt_x_q12 = 0;
+  int wiimote_tilt_y_q12 = 0;
+  int nunchuk_tilt_x_q12 = 0;
+  int nunchuk_tilt_y_q12 = 0;
   std::uint32_t generation = 0;
 };
 
 std::mutex s_wiimote_state_mutex;
 WiimoteInputSnapshot s_wiimote_state{};
 std::atomic<std::uint32_t> s_wiimote_shake_tick{0};
+WiimoteEmu::RotationalState s_wiimote_tilt_state{};
+WiimoteEmu::RotationalState s_nunchuk_tilt_state{};
+int s_wiimote_motion_last_mode = WIIMOTE_MODE_DISABLED;
 
 WiimoteCommon::ButtonData MapWiimoteButtons(const WiimoteInputSnapshot& input)
 {
@@ -1061,10 +1069,11 @@ EMSCRIPTEN_KEEPALIVE
 void SetWiimoteState(int mode, std::uint32_t buttons, int ir_x_q12, int ir_y_q12, int ir_visible,
                      int nunchuk_x, int nunchuk_y, std::uint32_t ext_buttons, int classic_lx,
                      int classic_ly, int classic_rx, int classic_ry, int classic_lt, int classic_rt,
-                     std::uint32_t generation)
+                     int wiimote_tilt_x_q12, int wiimote_tilt_y_q12, int nunchuk_tilt_x_q12,
+                     int nunchuk_tilt_y_q12, std::uint32_t generation)
 {
   WiimoteInputSnapshot next{};
-  next.mode = std::clamp(mode, WIIMOTE_MODE_DISABLED, WIIMOTE_MODE_MOTIONPLUS_NUNCHUK);
+  next.mode = std::clamp(mode, WIIMOTE_MODE_DISABLED, WIIMOTE_MODE_NUNCHUK_MOTION);
   next.buttons = buttons;
   next.ir_x_q12 = std::clamp(ir_x_q12, -4096, 4096);
   next.ir_y_q12 = std::clamp(ir_y_q12, -4096, 4096);
@@ -1078,6 +1087,10 @@ void SetWiimoteState(int mode, std::uint32_t buttons, int ir_x_q12, int ir_y_q12
   next.classic_ry = static_cast<std::uint8_t>(std::clamp(classic_ry, 0, 31));
   next.classic_lt = static_cast<std::uint8_t>(std::clamp(classic_lt, 0, 31));
   next.classic_rt = static_cast<std::uint8_t>(std::clamp(classic_rt, 0, 31));
+  next.wiimote_tilt_x_q12 = std::clamp(wiimote_tilt_x_q12, -4096, 4096);
+  next.wiimote_tilt_y_q12 = std::clamp(wiimote_tilt_y_q12, -4096, 4096);
+  next.nunchuk_tilt_x_q12 = std::clamp(nunchuk_tilt_x_q12, -4096, 4096);
+  next.nunchuk_tilt_y_q12 = std::clamp(nunchuk_tilt_y_q12, -4096, 4096);
   next.generation = generation;
   const std::lock_guard<std::mutex> lock(s_wiimote_state_mutex);
   s_wiimote_state = next;
@@ -1115,7 +1128,43 @@ int DolphinWeb_BuildWiimoteDesiredState(unsigned int index,
   target_state->buttons = MapWiimoteButtons(input);
 
   const std::uint32_t tick = s_wiimote_shake_tick.fetch_add(1, std::memory_order_relaxed);
-  Common::Vec3 accel{0.f, 0.f, static_cast<float>(WiimoteEmu::GRAVITY_ACCELERATION)};
+  constexpr float POLL_DT = 1.0f / 200.0f;
+  constexpr float TILT_MAX_ACCEL = 220.0f;
+  constexpr float HALF_PI = static_cast<float>(MathUtil::PI * 0.5);
+  const Common::Vec3 gravity_vec{0.f, 0.f, static_cast<float>(WiimoteEmu::GRAVITY_ACCELERATION)};
+
+  if (input.mode != s_wiimote_motion_last_mode)
+  {
+    s_wiimote_tilt_state = {};
+    s_nunchuk_tilt_state = {};
+    s_wiimote_motion_last_mode = input.mode;
+  }
+
+  Common::Vec3 accel = gravity_vec;
+  if (input.mode == WIIMOTE_MODE_NUNCHUK_MOTION || input.mode == WIIMOTE_MODE_MOTIONPLUS_NUNCHUK)
+  {
+    const float wx = static_cast<float>(input.wiimote_tilt_x_q12) / 4096.0f;
+    const float wy = static_cast<float>(input.wiimote_tilt_y_q12) / 4096.0f;
+    // Pitch (X): stick UP (+wy) -> -HALF_PI -> RotateX(+HALF_PI)*(0,0,g) = (0,-g,0) (pointing up).
+    // Dual-motion uses Roll (Y) for sideways tilt; MotionPlus uses Yaw (Z) for 360° sword slashes.
+    const Common::Vec3 target_wm =
+        input.mode == WIIMOTE_MODE_NUNCHUK_MOTION
+            ? Common::Vec3{-wy * HALF_PI, -wx * HALF_PI, 0.0f}
+            : Common::Vec3{-wy * HALF_PI, 0.0f, -wx * HALF_PI};
+    WiimoteEmu::ApproachAngleWithAccel(&s_wiimote_tilt_state, target_wm, TILT_MAX_ACCEL, POLL_DT);
+    accel = WiimoteEmu::GetRotationalMatrix(-s_wiimote_tilt_state.angle) * gravity_vec;
+    // Add crisp tangential snap impulse during rapid pose transitions; settles to 0 when held.
+    if (input.mode == WIIMOTE_MODE_NUNCHUK_MOTION)
+    {
+      accel.x += s_wiimote_tilt_state.angular_velocity.y * 0.45f;
+      accel.y += s_wiimote_tilt_state.angular_velocity.x * 0.45f;
+    }
+    else
+    {
+      accel.x += s_wiimote_tilt_state.angular_velocity.z * 0.45f;
+      accel.y += s_wiimote_tilt_state.angular_velocity.x * 0.45f;
+    }
+  }
   if (input.buttons & WII_BTN_SHAKE)
   {
     // 6Hz oscillation at 200Hz poll rate produces ~3g peak shake without
@@ -1153,12 +1202,12 @@ int DolphinWeb_BuildWiimoteDesiredState(unsigned int index,
 
   if (input.mode == WIIMOTE_MODE_MOTIONPLUS_NUNCHUK)
   {
-    Common::Vec3 ang_vel{0.f, 0.f, 0.f};
+    Common::Vec3 ang_vel = s_wiimote_tilt_state.angular_velocity;
     if (input.buttons & WII_BTN_SHAKE)
     {
       const float phase = static_cast<float>(tick) * (static_cast<float>(MathUtil::TAU) * 6.0f / 200.0f);
-      ang_vel.x = std::cos(phase) * 8.0f;
-      ang_vel.z = std::sin(phase) * 8.0f;
+      ang_vel.x += std::cos(phase) * 8.0f;
+      ang_vel.z += std::sin(phase) * 8.0f;
     }
     target_state->motion_plus = WiimoteEmu::MotionPlus::GetGyroscopeData(ang_vel);
   }
@@ -1167,7 +1216,8 @@ int DolphinWeb_BuildWiimoteDesiredState(unsigned int index,
     target_state->motion_plus = std::nullopt;
   }
 
-  if (input.mode == WIIMOTE_MODE_NUNCHUK || input.mode == WIIMOTE_MODE_MOTIONPLUS_NUNCHUK)
+  if (input.mode == WIIMOTE_MODE_NUNCHUK || input.mode == WIIMOTE_MODE_MOTIONPLUS_NUNCHUK ||
+      input.mode == WIIMOTE_MODE_NUNCHUK_MOTION)
   {
     WiimoteEmu::Nunchuk::DataFormat nc{};
     nc.jx = input.nunchuk_x;
@@ -1178,7 +1228,17 @@ int DolphinWeb_BuildWiimoteDesiredState(unsigned int index,
     if (input.buttons & WII_BTN_NUNCHUK_Z)
       nc_btn |= WiimoteEmu::Nunchuk::BUTTON_Z;
     nc.SetButtons(nc_btn);
-    Common::Vec3 nc_accel{0.f, 0.f, static_cast<float>(WiimoteEmu::GRAVITY_ACCELERATION)};
+    Common::Vec3 nc_accel = gravity_vec;
+    if (input.mode == WIIMOTE_MODE_NUNCHUK_MOTION)
+    {
+      const float nx = static_cast<float>(input.nunchuk_tilt_x_q12) / 4096.0f;
+      const float ny = static_cast<float>(input.nunchuk_tilt_y_q12) / 4096.0f;
+      const Common::Vec3 target_nc{-ny * HALF_PI, -nx * HALF_PI, 0.0f};
+      WiimoteEmu::ApproachAngleWithAccel(&s_nunchuk_tilt_state, target_nc, TILT_MAX_ACCEL, POLL_DT);
+      nc_accel = WiimoteEmu::GetRotationalMatrix(-s_nunchuk_tilt_state.angle) * gravity_vec;
+      nc_accel.x += s_nunchuk_tilt_state.angular_velocity.y * 0.45f;
+      nc_accel.y += s_nunchuk_tilt_state.angular_velocity.x * 0.45f;
+    }
     if (input.buttons & WII_BTN_NUNCHUK_SHAKE)
     {
       const float phase = static_cast<float>(tick) * (static_cast<float>(MathUtil::TAU) * 6.0f / 200.0f);

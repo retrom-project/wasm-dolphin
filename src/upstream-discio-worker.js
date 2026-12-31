@@ -2464,7 +2464,8 @@ function bindApi(module) {
               [
                 "number", "number", "number", "number", "number",
                 "number", "number", "number", "number", "number",
-                "number", "number", "number", "number", "number"
+                "number", "number", "number", "number", "number",
+                "number", "number", "number", "number"
               ],
               [
                 state.mode | 0,
@@ -2481,6 +2482,10 @@ function bindApi(module) {
                 state.classicRY | 0,
                 state.classicLT | 0,
                 state.classicRT | 0,
+                state.wiimoteTiltX | 0,
+                state.wiimoteTiltY | 0,
+                state.nunchukTiltX | 0,
+                state.nunchukTiltY | 0,
                 state.generation >>> 0
               ]
             )

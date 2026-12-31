@@ -91,6 +91,37 @@ test('sampleStandardGamepadWii and mergeWiiPadAndKeyboard cover Nunchuk, Sideway
   assert.equal(Boolean(classicZlOnly.extButtons & CLASSIC_BUTTONS.ZL), true);
   assert.equal(classicZlOnly.classicLT, 0);
 
+  const dualMotion = sampleStandardGamepadWii(
+    { connected: true, mapping: 'standard', buttons, axes: [-1, -1, 1, 1] },
+    'wiimote-nunchuk-motion'
+  );
+  assert.equal(dualMotion.mode, WII_CONTROLLER_MODES['wiimote-nunchuk-motion']);
+  assert.equal(dualMotion.nunchukX, 0x80);
+  assert.equal(dualMotion.nunchukY, 0x80);
+  assert.equal(dualMotion.nunchukTiltX, -4096);
+  assert.equal(dualMotion.nunchukTiltY, 4096);
+  assert.equal(dualMotion.wiimoteTiltX, 4096);
+  assert.equal(dualMotion.wiimoteTiltY, -4096);
+
+  const dualMotionKeys = mergeWiiPadAndKeyboard(
+    defaultWiimoteState('wiimote-nunchuk-motion'),
+    new Set(['KeyW', 'KeyD', 'KeyK', 'KeyJ'])
+  );
+  assert.equal(dualMotionKeys.nunchukTiltX, 4096);
+  assert.equal(dualMotionKeys.nunchukTiltY, 4096);
+  assert.equal(dualMotionKeys.wiimoteTiltX, -4096);
+  assert.equal(dualMotionKeys.wiimoteTiltY, -4096);
+
+  const motionPlus = sampleStandardGamepadWii(
+    { connected: true, mapping: 'standard', buttons, axes: [1, -1, -1, -1] },
+    'wiimote-motionplus-nunchuk'
+  );
+  assert.equal(motionPlus.mode, WII_CONTROLLER_MODES['wiimote-motionplus-nunchuk']);
+  assert.equal(motionPlus.nunchukX, 0xe0);
+  assert.equal(motionPlus.nunchukY, 0xe0);
+  assert.equal(motionPlus.wiimoteTiltX, -4096);
+  assert.equal(motionPlus.wiimoteTiltY, 4096);
+
   const merged = mergeWiiPadAndKeyboard(defaultWiimoteState('wiimote-nunchuk'), new Set(['KeyX', 'Space', 'KeyW']));
   assert.equal(Boolean(merged.buttons & WIIMOTE_BUTTONS.A), true);
   assert.equal(Boolean(merged.buttons & WIIMOTE_BUTTONS.SHAKE), true);
@@ -101,12 +132,16 @@ test('wiimote SAB snapshot round-trips cleanly', () => {
   const sab = new SharedArrayBuffer(WIIMOTE_STATE_SLOT_COUNT * Int32Array.BYTES_PER_ELEMENT);
   const view = new Int32Array(sab);
   const expected = {
-    ...defaultWiimoteState('wiimote-nunchuk'),
+    ...defaultWiimoteState('wiimote-nunchuk-motion'),
     buttons: WIIMOTE_BUTTONS.A | WIIMOTE_BUTTONS.PLUS,
     irX: -1234,
     irY: 2345,
     nunchukX: 0x30,
     nunchukY: 0xd0,
+    wiimoteTiltX: 2048,
+    wiimoteTiltY: -4096,
+    nunchukTiltX: -1024,
+    nunchukTiltY: 3072,
     generation: 7,
   };
   writeWiimoteStateSnapshot(view, expected);

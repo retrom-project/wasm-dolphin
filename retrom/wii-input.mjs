@@ -7,6 +7,7 @@ export const WII_CONTROLLER_MODES = Object.freeze({
   'wiimote-sideways': 3,
   classic: 4,
   'wiimote-motionplus-nunchuk': 5,
+  'wiimote-nunchuk-motion': 6,
 });
 
 export const WIIMOTE_BUTTONS = Object.freeze({
@@ -45,8 +46,8 @@ export const CLASSIC_BUTTONS = Object.freeze({
   RIGHT: 1 << 14,
 });
 
-export const WIIMOTE_STATE_SLOT_COUNT = 16;
-export const WIIMOTE_STATE_SEQUENCE_SLOT = 15;
+export const WIIMOTE_STATE_SLOT_COUNT = 20;
+export const WIIMOTE_STATE_SEQUENCE_SLOT = 19;
 
 export function defaultWiimoteState(modeName = 'wiimote-nunchuk') {
   const mode = WII_CONTROLLER_MODES[modeName] ?? WII_CONTROLLER_MODES['wiimote-nunchuk'];
@@ -65,6 +66,10 @@ export function defaultWiimoteState(modeName = 'wiimote-nunchuk') {
     classicRY: 16,
     classicLT: 0,
     classicRT: 0,
+    wiimoteTiltX: 0,
+    wiimoteTiltY: 0,
+    nunchukTiltX: 0,
+    nunchukTiltY: 0,
     generation: 0,
   };
 }
@@ -90,7 +95,11 @@ export function writeWiimoteStateSnapshot(view, state) {
   Atomics.store(view, 11, state.classicRY | 0);
   Atomics.store(view, 12, state.classicLT | 0);
   Atomics.store(view, 13, state.classicRT | 0);
-  Atomics.store(view, 14, state.generation | 0);
+  Atomics.store(view, 14, state.wiimoteTiltX | 0);
+  Atomics.store(view, 15, state.wiimoteTiltY | 0);
+  Atomics.store(view, 16, state.nunchukTiltX | 0);
+  Atomics.store(view, 17, state.nunchukTiltY | 0);
+  Atomics.store(view, 18, state.generation | 0);
   Atomics.store(view, WIIMOTE_STATE_SEQUENCE_SLOT, (writeSeq + 1) | 0);
 }
 
@@ -118,7 +127,11 @@ export function readWiimoteStateSnapshot(view) {
       classicRY: Atomics.load(view, 11) | 0,
       classicLT: Atomics.load(view, 12) | 0,
       classicRT: Atomics.load(view, 13) | 0,
-      generation: Atomics.load(view, 14) >>> 0,
+      wiimoteTiltX: Atomics.load(view, 14) | 0,
+      wiimoteTiltY: Atomics.load(view, 15) | 0,
+      nunchukTiltX: Atomics.load(view, 16) | 0,
+      nunchukTiltY: Atomics.load(view, 17) | 0,
+      generation: Atomics.load(view, 18) >>> 0,
     };
     const seqAfter = Atomics.load(view, WIIMOTE_STATE_SEQUENCE_SLOT) >>> 0;
     if (seqBefore === seqAfter && !(seqAfter & 1)) {
@@ -281,6 +294,18 @@ export function sampleStandardGamepadWii(pad, modeName = 'wiimote-nunchuk', irCu
     if (lx > 0.4) state.buttons = (state.buttons | WIIMOTE_BUTTONS.RIGHT) >>> 0;
     if (ly < -0.4) state.buttons = (state.buttons | WIIMOTE_BUTTONS.UP) >>> 0;
     if (ly > 0.4) state.buttons = (state.buttons | WIIMOTE_BUTTONS.DOWN) >>> 0;
+  } else if (state.mode === WII_CONTROLLER_MODES['wiimote-nunchuk-motion']) {
+    // Dual-stick 3D pose mode: Left Stick -> Nunchuk orientation, Right Stick -> Wiimote orientation.
+    state.nunchukTiltX = Math.max(-4096, Math.min(4096, Math.round(scaleAxis(lx, false) * 4096)));
+    state.nunchukTiltY = Math.max(-4096, Math.min(4096, Math.round(scaleAxis(ly, true) * 4096)));
+    state.wiimoteTiltX = Math.max(-4096, Math.min(4096, Math.round(scaleAxis(rx, false) * 4096)));
+    state.wiimoteTiltY = Math.max(-4096, Math.min(4096, Math.round(scaleAxis(ry, true) * 4096)));
+  } else if (state.mode === WII_CONTROLLER_MODES['wiimote-motionplus-nunchuk']) {
+    // MotionPlus + Nunchuk: Left Stick -> Nunchuk stick, Right Stick -> Wiimote MotionPlus orientation/slash.
+    state.nunchukX = axisToByte(lx, false, 0x80, 0x60, 0xff);
+    state.nunchukY = axisToByte(ly, true, 0x80, 0x60, 0xff);
+    state.wiimoteTiltX = Math.max(-4096, Math.min(4096, Math.round(scaleAxis(rx, false) * 4096)));
+    state.wiimoteTiltY = Math.max(-4096, Math.min(4096, Math.round(scaleAxis(ry, true) * 4096)));
   } else {
     state.nunchukX = axisToByte(lx, false, 0x80, 0x60, 0xff);
     state.nunchukY = axisToByte(ly, true, 0x80, 0x60, 0xff);
@@ -331,11 +356,25 @@ export function mergeWiiPadAndKeyboard(padState, pressedKeys, pointerDown = fals
   const right = pressedKeys.has('KeyD');
   const up = pressedKeys.has('KeyW');
   const down = pressedKeys.has('KeyS');
+  const rLeft = pressedKeys.has('KeyJ');
+  const rRight = pressedKeys.has('KeyL');
+  const rUp = pressedKeys.has('KeyI');
+  const rDown = pressedKeys.has('KeyK');
   if (state.mode === WII_CONTROLLER_MODES.wiimote || state.mode === WII_CONTROLLER_MODES['wiimote-sideways']) {
     if (left && !right) state.buttons = (state.buttons | WIIMOTE_BUTTONS.LEFT) >>> 0;
     if (right && !left) state.buttons = (state.buttons | WIIMOTE_BUTTONS.RIGHT) >>> 0;
     if (up && !down) state.buttons = (state.buttons | WIIMOTE_BUTTONS.UP) >>> 0;
     if (down && !up) state.buttons = (state.buttons | WIIMOTE_BUTTONS.DOWN) >>> 0;
+  } else if (state.mode === WII_CONTROLLER_MODES['wiimote-nunchuk-motion']) {
+    if (left !== right) state.nunchukTiltX = right ? 4096 : -4096;
+    if (up !== down) state.nunchukTiltY = up ? 4096 : -4096;
+    if (rLeft !== rRight) state.wiimoteTiltX = rRight ? 4096 : -4096;
+    if (rUp !== rDown) state.wiimoteTiltY = rUp ? 4096 : -4096;
+  } else if (state.mode === WII_CONTROLLER_MODES['wiimote-motionplus-nunchuk']) {
+    if (left !== right) state.nunchukX = right ? 0xe0 : 0x20;
+    if (up !== down) state.nunchukY = up ? 0xe0 : 0x20;
+    if (rLeft !== rRight) state.wiimoteTiltX = rRight ? 4096 : -4096;
+    if (rUp !== rDown) state.wiimoteTiltY = rUp ? 4096 : -4096;
   } else {
     if (left !== right) state.nunchukX = right ? 0xe0 : 0x20;
     if (up !== down) state.nunchukY = up ? 0xe0 : 0x20;
@@ -357,7 +396,11 @@ function wiimoteStatesEqual(a, b) {
     a.classicRX === b.classicRX &&
     a.classicRY === b.classicRY &&
     a.classicLT === b.classicLT &&
-    a.classicRT === b.classicRT;
+    a.classicRT === b.classicRT &&
+    a.wiimoteTiltX === b.wiimoteTiltX &&
+    a.wiimoteTiltY === b.wiimoteTiltY &&
+    a.nunchukTiltX === b.nunchukTiltX &&
+    a.nunchukTiltY === b.nunchukTiltY;
 }
 
 const TRACKED_KEYBOARD_CODES = new Set([
@@ -384,7 +427,9 @@ export function bindWiiInput(sendState, canvas, win, modeName = 'wiimote-nunchuk
       return;
     }
     if (next.buttons !== 0 || next.extButtons !== 0 ||
-        next.nunchukX !== 0x80 || next.nunchukY !== 0x80) {
+        next.nunchukX !== 0x80 || next.nunchukY !== 0x80 ||
+        next.wiimoteTiltX !== 0 || next.wiimoteTiltY !== 0 ||
+        next.nunchukTiltX !== 0 || next.nunchukTiltY !== 0) {
       onGesture?.();
     }
     lastSent = { ...next };
@@ -425,7 +470,10 @@ export function bindWiiInput(sendState, canvas, win, modeName = 'wiimote-nunchuk
       const pads = [...(win.navigator.getGamepads?.() ?? [])]
         .filter((pad) => pad?.connected && pad.mapping === 'standard');
       const pad = pads[0] ?? null;
-      if (pad && modeName !== 'classic') {
+      const irStickActive = modeName !== 'classic' &&
+        modeName !== 'wiimote-nunchuk-motion' &&
+        modeName !== 'wiimote-motionplus-nunchuk';
+      if (pad && irStickActive) {
         const rx = scaleAxis(pad.axes?.[2] ?? 0, false);
         const ry = scaleAxis(pad.axes?.[3] ?? 0, true);
         if (rx !== 0 || ry !== 0) {
@@ -434,7 +482,7 @@ export function bindWiiInput(sendState, canvas, win, modeName = 'wiimote-nunchuk
           irCursor.visible = true;
         }
       }
-      if (modeName !== 'classic') {
+      if (irStickActive) {
         const ix = (pressedKeys.has('KeyL') ? 1 : 0) - (pressedKeys.has('KeyJ') ? 1 : 0);
         const iy = (pressedKeys.has('KeyI') ? 1 : 0) - (pressedKeys.has('KeyK') ? 1 : 0);
         if (ix !== 0 || iy !== 0) {
