@@ -267,3 +267,66 @@ test('WebGPU async shader translation and GX pipeline compilation stay thread-sa
     assert.equal(workerSrc.includes(gameId), false, `discio worker must not branch on game ID ${gameId}`);
   }
 });
+
+test('Wii region-free WAD fallback and Wii JIT perf patches stay strictly generic and preserve invariants', () => {
+  const wadPatch = readFileSync(
+    join(root, 'patches/dolphin-wasm/retrom/0007-retrom-wii-wad-region-fallback.patch'),
+    'utf8'
+  );
+  const jitWiiPatch = readFileSync(
+    join(root, 'patches/dolphin-wasm/retrom/0002-retrom-ppc-wasm-jit-perf.patch'),
+    'utf8'
+  );
+  const discBridgeSrc = readFileSync(join(root, 'retrom/disc-bridge.mjs'), 'utf8');
+
+  // 0007: Region-free WAD/NAND titles derive TV region from TMD title ID country byte before fallback.
+  assert.match(wadPatch, /if \(\*region == DiscIO::Region::Unknown\)/);
+  assert.match(
+    wadPatch,
+    /DiscIO::CountryCodeToRegion\(static_cast<u8>\(tmd\.GetTitleId\(\) & 0xff\),\s*\n\+\s*DiscIO::Platform::WiiWAD\)/
+  );
+
+  // 0008: Position-independent inline mftb, Wii MEM2 dcbz, byte-swap/logical ops, scaled Wii hot tables,
+  // and perfmon guard on ExecuteOneBlock hot path.
+  assert.match(jitWiiPatch, /u32 core_timing_globals_delta = 0;/);
+  assert.match(jitWiiPatch, /void EmitMftb\(/);
+  assert.match(jitWiiPatch, /if \(UseMem2Direct\(layout, 32\)\)/);
+  assert.match(jitWiiPatch, /if \(inst\.SUBOP10 == 790\)\s*\/\/ lhbrx/);
+  assert.match(jitWiiPatch, /if \(inst\.SUBOP10 == 918\)\s*\/\/ sthbrx/);
+  assert.match(jitWiiPatch, /if \(inst\.SUBOP10 == 534\)\s*\/\/ lwbrx/);
+  assert.match(jitWiiPatch, /if \(inst\.SUBOP10 == 662\)\s*\/\/ stwbrx/);
+  assert.match(jitWiiPatch, /case 284:\s*\/\/ eqvx/);
+  assert.match(jitWiiPatch, /case 412:\s*\/\/ orcx/);
+  assert.match(jitWiiPatch, /SUPER_HOT_TABLE_SIZE = 32768;/);
+  assert.match(jitWiiPatch, /SUPER_HOT_PROMOTE_CAP = 8192;/);
+  assert.match(jitWiiPatch, /if \(features & FEATURE_FLAG_PERFMON\) \[\[unlikely\]\]/);
+
+  // Disc bridge read-ahead slab cache for synchronous worker preads.
+  assert.match(discBridgeSrc, /SLAB_BYTES = 256 \* 1024/);
+  assert.match(discBridgeSrc, /MAX_SLABS = 16/);
+
+  // 0008: WebGPU texture blit/resolve flushes any open staged pass before PushBlitTexture,
+  // and WebGPU skips redundant XFB-to-RAM encode passes (matching upstream default).
+  const blitPatch = readFileSync(
+    join(root, 'patches/dolphin-wasm/retrom/0008-retrom-webgpu-blit-pass-flush.patch'),
+    'utf8'
+  );
+  const coreSrc = readFileSync(join(root, 'core/upstream/dolphin_web_core.cpp'), 'utf8');
+  assert.match(blitPatch, /void FlushOpenPassForBlit\(\) \{ EndPassIfOpen\(\); \}/);
+  const flushCalls = blitPatch.match(/FlushOpenPassForBlit\(\);/g) ?? [];
+  assert.equal(flushCalls.length, 2, `expected 2 FlushOpenPassForBlit calls, got ${flushCalls.length}`);
+  assert.match(
+    coreSrc,
+    /Config::SetBase\(Config::GFX_HACK_SKIP_XFB_COPY_TO_RAM,\s*\n\s*s_video_backend == "OGL" \|\| s_video_backend == "WebGPU"\);/
+  );
+
+  for (const gameId of [
+    'GM8E01', 'GSAE01', 'PZLE01', 'GXXE01', 'GALE01', 'G4QE01',
+    'JADE', 'NAJ8', 'RMCP01', 'RMCE01', 'SF8P01', 'SF8E01', 'R3ME01', 'SB4E01', 'SMNE01'
+  ]) {
+    assert.equal(wadPatch.includes(gameId), false, `0007 patch must not branch on game ID ${gameId}`);
+    assert.equal(jitWiiPatch.includes(gameId), false, `0002 patch must not branch on game ID ${gameId}`);
+    assert.equal(blitPatch.includes(gameId), false, `0008 patch must not branch on game ID ${gameId}`);
+    assert.equal(discBridgeSrc.includes(gameId), false, `disc-bridge.mjs must not branch on game ID ${gameId}`);
+  }
+});

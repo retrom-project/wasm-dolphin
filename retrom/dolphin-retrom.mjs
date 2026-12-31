@@ -120,7 +120,7 @@ export async function createRetromDolphin(options) {
   canvas.width = 640;
   canvas.height = 480;
   canvas.tabIndex = 0;
-  canvas.style.cssText = 'display:block;width:100%;height:100%;object-fit:contain;outline:none;background:#000;';
+  canvas.style.cssText = 'display:block;width:100%;height:100%;object-fit:fill;outline:none;background:#000;';
   const ctx2d = canvas.getContext('2d', { alpha: false });
   if (!ctx2d) {
     throw Error('DOLPHIN_CANVAS_UNAVAILABLE');

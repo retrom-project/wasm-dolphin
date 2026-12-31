@@ -734,7 +734,8 @@ void EnsureRuntime()
   Config::SetBase(Config::MAIN_SLOT_B, ExpansionInterface::EXIDeviceType::None);
   Config::SetBase(Config::MAIN_AUDIO_BACKEND, std::string("Web Audio"));
   Config::SetBase(Config::MAIN_AUDIO_MUTED, false);
-  Config::SetBase(Config::GFX_HACK_SKIP_XFB_COPY_TO_RAM, s_video_backend == "OGL");
+  Config::SetBase(Config::GFX_HACK_SKIP_XFB_COPY_TO_RAM,
+                  s_video_backend == "OGL" || s_video_backend == "WebGPU");
   Config::SetBase(Config::GFX_HACK_COPY_EFB_SCALED, false);
   // Full-hash textures unconditionally (backed by WASM SIMD128 GetHash64) so
   // reused dynamic UI/font buffers never collide under sparse sampling.

@@ -158,6 +158,7 @@ test(
 #include <atomic>
 #include <bit>
 #include <cmath>
+#include <cstddef>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
@@ -192,6 +193,20 @@ struct PairedSingle {
   u64 ps0 = 0;
   u64 ps1 = 0;
 };
+}
+
+namespace CoreTiming {
+struct Globals {
+  s64 global_timer = 0;
+  int slice_length = 0;
+  u64 fake_TB_start_value = 0;
+  u64 fake_TB_start_ticks = 0;
+  float last_OC_factor_inverted = 0.0f;
+};
+}
+
+namespace SystemTimers {
+enum { TIMER_RATIO = 12 };
 }
 
 constexpr u64 FL_USE_FPU = (1ull << 18);
@@ -525,6 +540,64 @@ int main() {
     auto cfg_mod = BuildWasmCfgRegionModule(cfg, wii_layout);
     if (cfg_mod.empty()) return 16;
     DumpHex("WII_MEM2_CFG_FP", cfg_mod);
+    s_dolphin_web_disable_mask.store(DOLPHIN_WEB_DISABLE_WASM_COMPACT_CR);
+  }
+
+  // 6) Inline mftb (OPCD 31, SUBOP10 371, TBL=268 / TBU=269) with CoreTiming::Globals
+  // Use a negative mod-2^32 delta (-0x200) matching Core::System::Impl member order.
+  {
+    WasmStateLayout tb_layout = layout;
+    tb_layout.core_timing_globals_delta = static_cast<u32>(-0x200);
+    // mftb r3, 268 (TBR encoded as ((268 & 0x1f)<<5) | (268>>5) = (12<<5)|8 = 0x188)
+    const u32 tbr_tl = ((268u & 0x1fu) << 5) | (268u >> 5);
+    const u32 tbr_tu = ((269u & 0x1fu) << 5) | (269u >> 5);
+    const u32 mftb_r3_tl = (31u << 26) | (3u << 21) | (tbr_tl << 11) | (371u << 1);
+    const u32 mftb_r4_tu = (31u << 26) | (4u << 21) | (tbr_tu << 11) | (371u << 1);
+    std::vector<PPCAnalyst::CodeOp> ops = {
+      MakeOp(mftb_r3_tl, 0x80006000u, &kIntOp, {}, BitSet32{3}),
+      MakeOp(mftb_r4_tu, 0x80006004u, &kIntOp, {}, BitSet32{4}),
+    };
+    auto mod = BuildWasmCachedInterpreterBlock(ops, tb_layout, 0x80006008u, true, false, false);
+    if (mod.empty()) return 17;
+    DumpHex("WII_MFTB_INLINE", mod);
+  }
+
+  // 7) Wii MEM2 dcbz (OPCD 31, SUBOP10 1014) zeros 32 bytes directly in exram without system call
+  {
+    WasmStateLayout wii_layout = layout;
+    wii_layout.exram_base = 0x20000u;
+    wii_layout.exram_size_real = 0x10000u;
+    const u32 dcbz_r3_r4 = (31u << 26) | (3u << 16) | (4u << 11) | (1014u << 1);
+    std::vector<PPCAnalyst::CodeOp> ops = {
+      MakeOp(dcbz_r3_r4, 0x80007000u, &kIntOp, BitSet32{3, 4}, {}),
+    };
+    auto mod = BuildWasmCachedInterpreterBlock(ops, wii_layout, 0x80007004u, true, false, false);
+    if (mod.empty()) return 18;
+    DumpHex("WII_MEM2_DCBZ", mod);
+  }
+
+  // 8) orc. (31/412), eqv (31/284), lhbrx (31/790), sthbrx (31/918), lwbrx (31/534), stwbrx (31/662)
+  {
+    WasmStateLayout wii_layout = layout;
+    wii_layout.exram_base = 0x20000u;
+    wii_layout.exram_size_real = 0x10000u;
+    const u32 orc_rc  = (31u << 26) | (3u << 21) | (5u << 16) | (4u << 11) | (412u << 1) | 1u;
+    const u32 eqv_op  = (31u << 26) | (3u << 21) | (6u << 16) | (4u << 11) | (284u << 1);
+    const u32 lhbrx   = (31u << 26) | (7u << 21) | (8u << 16) | (9u << 11) | (790u << 1);
+    const u32 sthbrx  = (31u << 26) | (7u << 21) | (8u << 16) | (10u << 11) | (918u << 1);
+    const u32 lwbrx   = (31u << 26) | (11u << 21) | (8u << 16) | (12u << 11) | (534u << 1);
+    const u32 stwbrx  = (31u << 26) | (11u << 21) | (8u << 16) | (13u << 11) | (662u << 1);
+    std::vector<PPCAnalyst::CodeOp> ops = {
+      MakeOp(orc_rc,  0x80008000u, &kIntOp, BitSet32{3, 4}, BitSet32{5}),
+      MakeOp(eqv_op,  0x80008004u, &kIntOp, BitSet32{3, 4}, BitSet32{6}),
+      MakeOp(lhbrx,   0x80008008u, &kIntOp, BitSet32{8, 9}, BitSet32{7}),
+      MakeOp(sthbrx,  0x8000800cu, &kIntOp, BitSet32{7, 8, 10}, {}),
+      MakeOp(lwbrx,   0x80008010u, &kIntOp, BitSet32{8, 12}, BitSet32{11}),
+      MakeOp(stwbrx,  0x80008014u, &kIntOp, BitSet32{11, 8, 13}, {}),
+    };
+    auto mod = BuildWasmCachedInterpreterBlock(ops, wii_layout, 0x80008018u, true, false, false);
+    if (mod.empty()) return 19;
+    DumpHex("WII_INT_BSWAP_LOGICAL", mod);
   }
 
   return 0;
@@ -711,6 +784,93 @@ int main() {
       assert.equal(dv.getUint32(GPR(0), true), 0x90001234, "live r0 preserved across CFG lfs");
       assert.equal(dv.getUint32(GPR(5), true), 0x90001234, "r5 copied intact live r0 (not masked FP offset)");
       assert.equal(dv.getUint32(NPC, true), 0x80005120);
+    }
+
+    // --- 6. Verify inline mftb computes exact 64-bit timebase without system import call ---
+    {
+      const SB = 0x2600;
+      const CT = SB - 0x200; // matches negative mod-2^32 core_timing_globals_delta (-0x200)
+      u8.fill(0, CT, SB + 0x1500);
+      let sysCalls = 0;
+      const fn = makeTestInstance(modules.WII_MFTB_INLINE, memory, {
+        system: () => { sysCalls++; return 0; },
+      });
+      // global_timer = 1_000_000_000_000n, slice_length = 20000, downcount = 5000, oc_inv = 1.0
+      // ticks = 1_000_000_000_000n + (20000 - 5000) = 1_000_000_015_000n
+      // fake_tb_start_ticks = 1_000_000n, fake_tb_start_value = 0x00000002_00000100n
+      // tb = 0x2_00000100n + (999_999_015_000n / 12n)
+      const globalTimer = 1_000_000_000_000n;
+      const sliceLength = 20000;
+      const downcount = 5000;
+      const fakeStartVal = 0x0000000200000100n;
+      const fakeStartTicks = 1_000_000n;
+      dv.setBigInt64(CT + 0, globalTimer, true);
+      dv.setInt32(CT + 8, sliceLength, true);
+      dv.setBigUint64(CT + 16, fakeStartVal, true);
+      dv.setBigUint64(CT + 24, fakeStartTicks, true);
+      dv.setFloat32(CT + 32, 1.0, true);
+      dv.setInt32(SB + DC, downcount, true);
+      assert.equal(fn(SB), 0);
+      assert.equal(sysCalls, 0, "inline mftb must not invoke system import");
+      const expectedTb = fakeStartVal + ((globalTimer + BigInt(sliceLength - downcount) - fakeStartTicks) / 12n);
+      assert.equal(dv.getUint32(SB + GPR(3), true), Number(expectedTb & 0xffffffffn));
+      assert.equal(dv.getUint32(SB + GPR(4), true), Number((expectedTb >> 32n) & 0xffffffffn));
+      assert.equal(dv.getBigUint64(SB + SPR(268), true), expectedTb);
+    }
+
+    // --- 7. Verify Wii MEM2 dcbz zeros 32 bytes directly in EXRAM without system import call ---
+    {
+      const EXRAM = 0x20000;
+      u8.fill(0, 0, 0x1500);
+      u8.fill(0xaa, EXRAM + 0x200, EXRAM + 0x260);
+      let sysCalls = 0;
+      const fn = makeTestInstance(modules.WII_MEM2_DCBZ, memory, {
+        system: () => { sysCalls++; return 0; },
+      });
+      dv.setUint32(SPR(1008), 1 << 14, true); // HID0.DCE = 1
+      dv.setUint8(0x036c, 0); // m_enable_dcache = 0
+      dv.setUint32(GPR(3), 0x90000220, true); // MEM2 address
+      dv.setUint32(GPR(4), 0x0000000f, true); // unaligned +15 -> clears [0x220..0x23f]
+      assert.equal(fn(0), 0);
+      assert.equal(sysCalls, 0, "Wii MEM2 dcbz must not invoke system import");
+      assert.equal(u8[EXRAM + 0x21f], 0xaa, "byte before cache line untouched");
+      for (let i = 0; i < 32; i++) assert.equal(u8[EXRAM + 0x220 + i], 0, `MEM2 dcbz byte ${i}`);
+      assert.equal(u8[EXRAM + 0x240], 0xaa, "byte after cache line untouched");
+    }
+
+    // --- 8. Verify orc., eqv, lhbrx, sthbrx, lwbrx, stwbrx (incl. Wii MEM2) ---
+    {
+      const EXRAM = 0x20000;
+      u8.fill(0, 0, 0x1500);
+      const fn = makeTestInstance(modules.WII_INT_BSWAP_LOGICAL, memory);
+      dv.setUint32(GPR(3), 0x0f0f00ff, true);
+      dv.setUint32(GPR(4), 0x00ff0f0f, true);
+      // Put little-endian 0x3412 at MEM2+0x300 (bytes 0x12, 0x34) -> lhbrx loads 0x3412!
+      u8[EXRAM + 0x300] = 0x12;
+      u8[EXRAM + 0x301] = 0x34;
+      // Put little-endian 0x78563412 at MEM2+0x310 -> lwbrx loads 0x78563412!
+      u8[EXRAM + 0x310] = 0x12;
+      u8[EXRAM + 0x311] = 0x34;
+      u8[EXRAM + 0x312] = 0x56;
+      u8[EXRAM + 0x313] = 0x78;
+      dv.setUint32(GPR(8), 0x90000300, true);
+      dv.setUint32(GPR(9), 0, true);
+      dv.setUint32(GPR(10), 4, true);
+      dv.setUint32(GPR(12), 0x10, true);
+      dv.setUint32(GPR(13), 0x14, true);
+      assert.equal(fn(0), 0);
+      const expectedOrc = (0x0f0f00ff | (~0x00ff0f0f)) >>> 0;
+      const expectedEqv = (~(0x0f0f00ff ^ 0x00ff0f0f)) >>> 0;
+      assert.equal(dv.getUint32(GPR(5), true), expectedOrc, "orc.");
+      assert.equal(dv.getUint32(GPR(6), true), expectedEqv, "eqv");
+      assert.equal(dv.getUint32(GPR(7), true), 0x3412, "lhbrx from MEM2");
+      assert.equal(u8[EXRAM + 0x304], 0x12, "sthbrx byte 0");
+      assert.equal(u8[EXRAM + 0x305], 0x34, "sthbrx byte 1");
+      assert.equal(dv.getUint32(GPR(11), true), 0x78563412, "lwbrx from MEM2");
+      assert.equal(u8[EXRAM + 0x314], 0x12, "stwbrx byte 0");
+      assert.equal(u8[EXRAM + 0x315], 0x34, "stwbrx byte 1");
+      assert.equal(u8[EXRAM + 0x316], 0x56, "stwbrx byte 2");
+      assert.equal(u8[EXRAM + 0x317], 0x78, "stwbrx byte 3");
     }
   }
 );

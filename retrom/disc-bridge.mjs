@@ -153,6 +153,7 @@ export function attachContentBridge(reader, reportFailure) {
   let failed = false;
   let activeController = null;
   let fallbackTimer = 0;
+  let scratchBuf = null;
 
   const reportFatal = (error) => {
     if (closed || failed) {
@@ -190,7 +191,10 @@ export function attachContentBridge(reader, reportFailure) {
     const controller = new AbortController();
     activeController = controller;
     try {
-      const scratch = new Uint8Array(clampedLength);
+      if (!scratchBuf || scratchBuf.byteLength < clampedLength) {
+        scratchBuf = new Uint8Array(Math.min(DATA_CAPACITY_BYTES, Math.max(clampedLength, 256 * 1024)));
+      }
+      const scratch = scratchBuf.subarray(0, clampedLength);
       const got = await cancellable(reader.readInto(offset, scratch, controller.signal), controller.signal);
       if (closed || controller.signal.aborted) {
         completeRequest(E_CANCELLED);
@@ -297,6 +301,70 @@ export function createWorkerContentReader(sab, sizeBytes) {
     throw Error('DOLPHIN_CONTENT_BRIDGE_INVALID');
   }
 
+  const SLAB_BYTES = 256 * 1024;
+  const MAX_SLABS = 16; // 4 MiB bounded aligned read-ahead cache for small disc/cluster reads
+  const slabCache = new Map();
+
+  const readThroughBridge = (pos, target, targetOffset, chunkLen) => {
+    if (Atomics.load(i32, H_STATE) === STATE_CLOSED) {
+      return E_CANCELLED;
+    }
+    Atomics.store(i32, H_OFFSET_LO, pos >>> 0);
+    Atomics.store(i32, H_OFFSET_HI, Math.floor(pos / 0x100000000) >>> 0);
+    Atomics.store(i32, H_LENGTH, chunkLen >>> 0);
+    Atomics.store(i32, H_RESULT, 0);
+    Atomics.store(i32, H_STATE, STATE_PENDING);
+    Atomics.add(i32, H_DOORBELL, 1);
+    Atomics.notify(i32, H_DOORBELL);
+
+    while (true) {
+      const state = Atomics.load(i32, H_STATE);
+      if (state !== STATE_PENDING) {
+        break;
+      }
+      Atomics.wait(i32, H_STATE, STATE_PENDING);
+    }
+
+    const finalState = Atomics.load(i32, H_STATE);
+    const result = Atomics.load(i32, H_RESULT);
+    if (finalState === STATE_CLOSED || result < 0) {
+      return result < 0 ? result : E_CANCELLED;
+    }
+    if (result > 0) {
+      target.set(dataU8.subarray(0, result), targetOffset);
+    }
+    Atomics.store(i32, H_STATE, STATE_FREE);
+    return result;
+  };
+
+  const getSlab = (slabIndex) => {
+    const existing = slabCache.get(slabIndex);
+    if (existing !== undefined) {
+      slabCache.delete(slabIndex);
+      slabCache.set(slabIndex, existing);
+      return existing;
+    }
+    const slabPos = slabIndex * SLAB_BYTES;
+    const slabLen = Math.min(SLAB_BYTES, sizeBytes - slabPos);
+    if (slabLen <= 0) {
+      return new Uint8Array(0);
+    }
+    const slab = new Uint8Array(slabLen);
+    const got = readThroughBridge(slabPos, slab, 0, slabLen);
+    if (got < 0) {
+      return got;
+    }
+    const filled = got === slabLen ? slab : slab.subarray(0, got);
+    if (filled.byteLength > 0) {
+      if (slabCache.size >= MAX_SLABS) {
+        const oldestKey = slabCache.keys().next().value;
+        slabCache.delete(oldestKey);
+      }
+      slabCache.set(slabIndex, filled);
+    }
+    return filled;
+  };
+
   return {
     sizeBytes,
     readSync(position, buffer, offset, length) {
@@ -308,39 +376,38 @@ export function createWorkerContentReader(sab, sizeBytes) {
       }
       const total = Math.min(length, sizeBytes - position);
       let copied = 0;
+      if (total <= SLAB_BYTES) {
+        while (copied < total) {
+          const pos = position + copied;
+          const slabIndex = Math.floor(pos / SLAB_BYTES);
+          const slabOffset = pos - slabIndex * SLAB_BYTES;
+          const slab = getSlab(slabIndex);
+          if (typeof slab === 'number') {
+            return slab;
+          }
+          const avail = slab.byteLength - slabOffset;
+          if (avail <= 0) {
+            break;
+          }
+          const take = Math.min(total - copied, avail);
+          buffer.set(slab.subarray(slabOffset, slabOffset + take), offset + copied);
+          copied += take;
+          if (slab.byteLength < Math.min(SLAB_BYTES, sizeBytes - slabIndex * SLAB_BYTES)) {
+            break;
+          }
+        }
+        return copied;
+      }
       while (copied < total) {
         const chunkLen = Math.min(DATA_CAPACITY_BYTES, total - copied);
         const pos = position + copied;
-        if (Atomics.load(i32, H_STATE) === STATE_CLOSED) {
-          return E_CANCELLED;
-        }
-        Atomics.store(i32, H_OFFSET_LO, pos >>> 0);
-        Atomics.store(i32, H_OFFSET_HI, Math.floor(pos / 0x100000000) >>> 0);
-        Atomics.store(i32, H_LENGTH, chunkLen >>> 0);
-        Atomics.store(i32, H_RESULT, 0);
-        Atomics.store(i32, H_STATE, STATE_PENDING);
-        Atomics.add(i32, H_DOORBELL, 1);
-        Atomics.notify(i32, H_DOORBELL);
-
-        while (true) {
-          const state = Atomics.load(i32, H_STATE);
-          if (state !== STATE_PENDING) {
-            break;
-          }
-          Atomics.wait(i32, H_STATE, STATE_PENDING);
-        }
-
-        const finalState = Atomics.load(i32, H_STATE);
-        const result = Atomics.load(i32, H_RESULT);
-        if (finalState === STATE_CLOSED || result < 0) {
-          return result < 0 ? result : E_CANCELLED;
+        const result = readThroughBridge(pos, buffer, offset + copied, chunkLen);
+        if (result < 0) {
+          return result;
         }
         if (result === 0) {
-          Atomics.store(i32, H_STATE, STATE_FREE);
           break;
         }
-        buffer.set(dataU8.subarray(0, result), offset + copied);
-        Atomics.store(i32, H_STATE, STATE_FREE);
         copied += result;
         if (result < chunkLen) {
           break;
