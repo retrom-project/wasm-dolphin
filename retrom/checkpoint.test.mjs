@@ -42,6 +42,8 @@ test('decodeCheckpoint rejects wrong disc digest, traversal paths, missing state
   ]), digestA), /DOLPHIN_CHECKPOINT_INVALID/);
   assert.equal(isAllowedCheckpointPath('state.sav'), true);
   assert.equal(isAllowedCheckpointPath('gc/USA/Card A/save.gci'), true);
+  assert.equal(isAllowedCheckpointPath('wii/00010000/524d4345/data/rksys.dat'), true);
+  assert.equal(isAllowedCheckpointPath('wii/../bad'), false);
   assert.equal(isAllowedCheckpointPath('gc/../bad'), false);
   assert.equal(isAllowedCheckpointPath('/etc/passwd'), false);
 });

@@ -1,0 +1,28 @@
+diff --git a/Source/Core/Core/ConfigManager.cpp b/Source/Core/Core/ConfigManager.cpp
+index 8404cfff07..03d7952859 100644
+--- a/Source/Core/Core/ConfigManager.cpp
++++ b/Source/Core/Core/ConfigManager.cpp
+@@ -379,6 +379,11 @@ struct SetGameMetadata
+ 
+     const IOS::ES::TMDReader& tmd = wad.GetTMD();
+     *region = tmd.GetRegion();
++    if (*region == DiscIO::Region::Unknown)
++    {
++      *region = DiscIO::CountryCodeToRegion(static_cast<u8>(tmd.GetTitleId() & 0xff),
++                                            DiscIO::Platform::WiiWAD);
++    }
+     system.SetIsWii(true);
+     config->SetRunningGameMetadata(tmd, DiscIO::Platform::WiiWAD);
+ 
+@@ -396,6 +401,11 @@ struct SetGameMetadata
+     }
+ 
+     *region = tmd.GetRegion();
++    if (*region == DiscIO::Region::Unknown)
++    {
++      *region = DiscIO::CountryCodeToRegion(static_cast<u8>(tmd.GetTitleId() & 0xff),
++                                            DiscIO::Platform::WiiWAD);
++    }
+     system.SetIsWii(true);
+     config->SetRunningGameMetadata(tmd, DiscIO::Platform::WiiWAD);
+ 

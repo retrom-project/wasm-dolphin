@@ -1,0 +1,46 @@
+diff --git a/Source/Core/VideoBackends/WebGPU/WebGPUGfx.h b/Source/Core/VideoBackends/WebGPU/WebGPUGfx.h
+index 9c6c2ecd54..c0f4155fc0 100644
+--- a/Source/Core/VideoBackends/WebGPU/WebGPUGfx.h
++++ b/Source/Core/VideoBackends/WebGPU/WebGPUGfx.h
+@@ -58,6 +58,11 @@ public:
+   // EFB-copy textures → every textured draw that samples them is black.
+   void UploadUtilityUniforms(const void* data, u32 size);
+ 
++  // Flush any open staged render pass before an immediate encoder-level texture
++  // blit/resolve (e.g. StitchXFBCopy -> CopyRectangleFromTexture) so
++  // PushBlitTexture does not poison/abort the active pass.
++  void FlushOpenPassForBlit() { EndPassIfOpen(); }
++
+   std::unique_ptr<AbstractTexture> CreateTexture(const TextureConfig& config,
+                                                  std::string_view name) override;
+   std::unique_ptr<AbstractStagingTexture>
+diff --git a/Source/Core/VideoBackends/WebGPU/WebGPUTexture.cpp b/Source/Core/VideoBackends/WebGPU/WebGPUTexture.cpp
+index 2a52e7dec8..57f995d4f9 100644
+--- a/Source/Core/VideoBackends/WebGPU/WebGPUTexture.cpp
++++ b/Source/Core/VideoBackends/WebGPU/WebGPUTexture.cpp
+@@ -7,6 +7,7 @@
+ #include <cstring>
+ 
+ #include "VideoBackends/WebGPU/WebGPUCommandStream.h"
++#include "VideoBackends/WebGPU/WebGPUGfx.h"
+ 
+ namespace WebGPU
+ {
+@@ -146,6 +147,8 @@ void WebGPUTexture::CopyRectangleFromTexture(const AbstractTexture* src,
+   const u32 dst_id = EnsureBridgeId();
+   if (src_id != 0 && dst_id != 0)
+   {
++    if (g_gfx)
++      static_cast<WebGPUGfx*>(g_gfx.get())->FlushOpenPassForBlit();
+     const auto clamp0 = [](int v) { return v < 0 ? 0u : static_cast<u32>(v); };
+     GetCommandStream().PushBlitTexture(
+         src_id, dst_id, clamp0(src_rect.left), clamp0(src_rect.top),
+@@ -167,6 +170,8 @@ void WebGPUTexture::ResolveFromTexture(const AbstractTexture* src,
+   const u32 dst_id = EnsureBridgeId();
+   if (src_id == 0 || dst_id == 0)
+     return;
++  if (g_gfx)
++    static_cast<WebGPUGfx*>(g_gfx.get())->FlushOpenPassForBlit();
+   const auto clamp0 = [](int v) { return v < 0 ? 0u : static_cast<u32>(v); };
+   GetCommandStream().PushBlitTexture(
+       src_id, dst_id, clamp0(rect.left), clamp0(rect.top), clamp0(rect.GetWidth()),

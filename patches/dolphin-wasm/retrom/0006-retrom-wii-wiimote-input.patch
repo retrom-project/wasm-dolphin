@@ -1,0 +1,94 @@
+--- a/Source/Core/Core/HW/Wiimote.cpp
++++ b/Source/Core/Core/HW/Wiimote.cpp
+@@ -47,7 +47,9 @@
+     return;
+   }
+ 
++#ifndef __EMSCRIPTEN__
+   WiimoteReal::HandleWiimoteSourceChange(index);
++#endif
+ 
+   const Core::CPUThreadGuard guard(Core::System::GetInstance());
+   WiimoteCommon::UpdateSource(index);
+@@ -165,7 +167,9 @@
+ 
+   s_config.ClearControllers();
+ 
++#ifndef __EMSCRIPTEN__
+   WiimoteReal::Stop();
++#endif
+ 
+   if (s_config_callback_id)
+   {
+@@ -190,7 +194,9 @@
+     s_config_callback_id = Config::AddConfigChangedCallback(RefreshConfig);
+   RefreshConfig();
+ 
++#ifndef __EMSCRIPTEN__
+   WiimoteReal::Initialize(init_mode);
++#endif
+ 
+   // Reload Wiimotes with our settings
+   auto& movie = Core::System::GetInstance().GetMovie();
+@@ -217,12 +223,16 @@
+ 
+ void Resume()
+ {
++#ifndef __EMSCRIPTEN__
+   WiimoteReal::Resume();
++#endif
+ }
+ 
+ void Pause()
+ {
++#ifndef __EMSCRIPTEN__
+   WiimoteReal::Pause();
++#endif
+ }
+ 
+ void DoState(PointerWrap& p)
+--- a/Source/Core/Core/HW/WiimoteEmu/WiimoteEmu.cpp
++++ b/Source/Core/Core/HW/WiimoteEmu/WiimoteEmu.cpp
+@@ -51,6 +51,14 @@
+ #include "InputCommon/ControllerEmu/ControlGroup/ModifySettingsButton.h"
+ #include "InputCommon/ControllerEmu/ControlGroup/Tilt.h"
+ 
++#ifdef __EMSCRIPTEN__
++extern "C" int DolphinWeb_BuildWiimoteDesiredState(unsigned int index,
++                                                   WiimoteEmu::DesiredWiimoteState* target_state,
++                                                   int sensor_bar_enabled);
++extern "C" int DolphinWeb_GetWiimoteButtons(unsigned int index,
++                                            WiimoteCommon::ButtonData* buttons);
++#endif
++
+ namespace WiimoteEmu
+ {
+ using namespace WiimoteCommon;
+@@ -481,6 +489,14 @@
+ void Wiimote::BuildDesiredWiimoteState(DesiredWiimoteState* target_state,
+                                        SensorBarState sensor_bar_state)
+ {
++#ifdef __EMSCRIPTEN__
++  if (DolphinWeb_BuildWiimoteDesiredState(
++          m_index, target_state, sensor_bar_state == SensorBarState::Enabled ? 1 : 0))
++  {
++    return;
++  }
++#endif
++
+   // Hotkey / settings modifier
+   // Data is later accessed in IsSideways and IsUpright
+   m_hotkeys->UpdateState();
+@@ -641,6 +657,12 @@
+ 
+ ButtonData Wiimote::GetCurrentlyPressedButtons()
+ {
++#ifdef __EMSCRIPTEN__
++  ButtonData web_buttons{};
++  if (DolphinWeb_GetWiimoteButtons(m_index, &web_buttons))
++    return web_buttons;
++#endif
++
+   const auto lock = GetStateLock();
+ 
+   ButtonData buttons{};

@@ -17,7 +17,7 @@ export function isAllowedCheckpointPath(path) {
   if (path === 'state.sav') {
     return true;
   }
-  if (!path.startsWith('gc/') || path.endsWith('/') || path.includes('\\') || path.includes('\0')) {
+  if ((!path.startsWith('gc/') && !path.startsWith('wii/')) || path.endsWith('/') || path.includes('\\') || path.includes('\0')) {
     return false;
   }
   const parts = path.split('/');
@@ -109,7 +109,7 @@ export function decodeCheckpoint(bytes, digest) {
         offset + entry.size > bytes.byteLength) {
       throw Error('DOLPHIN_CHECKPOINT_INVALID');
     }
-    if (entry.path.startsWith('gc/') && entry.size > MAX_GC_FILE_BYTES) {
+    if ((entry.path.startsWith('gc/') || entry.path.startsWith('wii/')) && entry.size > MAX_GC_FILE_BYTES) {
       throw Error('DOLPHIN_CHECKPOINT_INVALID');
     }
     files.set(entry.path, bytes.slice(offset, offset + entry.size));
@@ -175,6 +175,72 @@ export function writeGcDirectoryFiles(FS, files, rootDir = '/dolphin-user/GC') {
       throw Error('DOLPHIN_CHECKPOINT_INVALID');
     }
     const rel = path.slice(3);
+    const fullPath = `${rootDir}/${rel}`;
+    const lastSlash = fullPath.lastIndexOf('/');
+    if (lastSlash > 0) {
+      FS.mkdirTree(fullPath.slice(0, lastSlash));
+    }
+    FS.writeFile(fullPath, bytes);
+  }
+}
+
+/**
+ * Recursively collect Wii NAND save data files beneath /dolphin-user/Wii/title/<hi>/<lo>/data
+ * (excluding WAD content binaries) for inclusion in checkpoints as 'wii/<relPath>'.
+ */
+export function collectWiiTitleSaveFiles(FS, rootDir = '/dolphin-user/Wii/title') {
+  const results = [];
+  const walk = (dir, prefix, insideData) => {
+    let entries;
+    try {
+      entries = FS.readdir(dir);
+    } catch {
+      return;
+    }
+    for (const name of entries) {
+      if (name === '.' || name === '..') {
+        continue;
+      }
+      const fullPath = `${dir}/${name}`;
+      const relPath = prefix ? `${prefix}/${name}` : name;
+      let stat;
+      try {
+        stat = FS.stat(fullPath);
+      } catch {
+        continue;
+      }
+      if (FS.isDir(stat.mode)) {
+        const parts = relPath.split('/');
+        if (parts.length === 3 && name !== 'data') {
+          continue;
+        }
+        walk(fullPath, relPath, insideData || (parts.length === 3 && name === 'data'));
+      } else if (insideData && FS.isFile(stat.mode)) {
+        const key = `wii/${relPath}`;
+        if (isAllowedCheckpointPath(key) && results.length < MAX_FILES - 1) {
+          const data = FS.readFile(fullPath);
+          if (data.byteLength <= MAX_GC_FILE_BYTES) {
+            results.push({ path: key, bytes: data.slice() });
+          }
+        }
+      }
+    }
+  };
+  walk(rootDir, '', false);
+  results.sort((a, b) => a.path.localeCompare(b.path));
+  return results;
+}
+
+/**
+ * Write restored wii/<relPath> save data files into /dolphin-user/Wii/title before BootDisc.
+ */
+export function writeWiiTitleSaveFiles(FS, files, rootDir = '/dolphin-user/Wii/title') {
+  FS.mkdirTree(rootDir);
+  for (const { path, bytes } of files) {
+    if (!isAllowedCheckpointPath(path) || !path.startsWith('wii/') || !isUint8Array(bytes)) {
+      throw Error('DOLPHIN_CHECKPOINT_INVALID');
+    }
+    const rel = path.slice(4);
     const fullPath = `${rootDir}/${rel}`;
     const lastSlash = fullPath.lastIndexOf('/');
     if (lastSlash > 0) {

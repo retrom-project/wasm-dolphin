@@ -17,8 +17,11 @@ import {
 } from "../retrom/disc-bridge.mjs";
 import {
   collectGcDirectoryFiles,
-  writeGcDirectoryFiles
+  collectWiiTitleSaveFiles,
+  writeGcDirectoryFiles,
+  writeWiiTitleSaveFiles
 } from "../retrom/checkpoint.mjs";
+import { readWiimoteStateSnapshot } from "../retrom/wii-input.mjs";
 import { parseDolHeader } from "./dol.js";
 import { decodeWgpuSamplerState } from "./wgpu-sampler-state.js";
 import { decodePrebuiltCache } from "./prebuilt-jit-cache-format.js";
@@ -468,6 +471,8 @@ let presentationPacingMode = "smooth";
 let legacyTickQueue = false;
 let inputStateSabView = null;
 let lastInputStateGeneration = 0;
+let wiimoteStateSabView = null;
+let lastWiimoteStateGeneration = 0;
 // Detached OGL mode: worker owns a standalone OffscreenCanvas for the GL
 // backend (no transferControlToOffscreen, no compositor binding). After
 // each GL swap the worker transferToImageBitmap()s the canvas and posts
@@ -912,6 +917,10 @@ async function handleMessage(type, payload) {
         inputStateSabView = new Int32Array(payload.inputStateSab);
         lastInputStateGeneration = 0;
       }
+      if (payload.wiimoteStateSab instanceof SharedArrayBuffer) {
+        wiimoteStateSabView = new Int32Array(payload.wiimoteStateSab);
+        lastWiimoteStateGeneration = 0;
+      }
       // SAB pixel transport: set up shared views once. The worker's
       // presentation loop will copy s_framebuffer bytes into oglPixelSabView
       // per OGL swap and bump oglMetaSabView[0] atomically — main thread
@@ -1028,6 +1037,9 @@ async function handleMessage(type, payload) {
         analogB: payload.analogB,
         inputGeneration: payload.inputGeneration
       }, payload.inputSentAtEpochMs, "post");
+      return {};
+    case "setWiimoteState":
+      applyWiimoteStateSnapshot(payload);
       return {};
     case "runFrame":
       if (!presentationLoopActive) {
@@ -2456,6 +2468,41 @@ function bindApi(module) {
               ]
             )
         : null,
+    setWiimoteState:
+      typeof module._SetWiimoteState === "function"
+        ? (state) =>
+            ccall(
+              "SetWiimoteState",
+              null,
+              [
+                "number", "number", "number", "number", "number",
+                "number", "number", "number", "number", "number",
+                "number", "number", "number", "number", "number",
+                "number", "number", "number", "number"
+              ],
+              [
+                state.mode | 0,
+                state.buttons >>> 0,
+                state.irX | 0,
+                state.irY | 0,
+                state.irVisible ? 1 : 0,
+                state.nunchukX | 0,
+                state.nunchukY | 0,
+                state.extButtons >>> 0,
+                state.classicLX | 0,
+                state.classicLY | 0,
+                state.classicRX | 0,
+                state.classicRY | 0,
+                state.classicLT | 0,
+                state.classicRT | 0,
+                state.wiimoteTiltX | 0,
+                state.wiimoteTiltY | 0,
+                state.nunchukTiltX | 0,
+                state.nunchukTiltY | 0,
+                state.generation >>> 0
+              ]
+            )
+        : null,
     runFrame: cwrap("RunFrame", null, []),
     frameWidth: cwrap("FrameWidth", "number", []),
     frameHeight: cwrap("FrameHeight", "number", []),
@@ -2597,7 +2644,7 @@ async function mountContentBridge(payload) {
   if (!moduleInstance || !api) {
     throw new Error("DOLPHIN_CORE_NOT_LOADED");
   }
-  const { sab, sizeBytes, name, gcFiles = [] } = payload ?? {};
+  const { sab, sizeBytes, name, gcFiles = [], wiiFiles = [], initialWiimoteState = null } = payload ?? {};
   retromCoreCrashed = false;
   retromDiscIoAborted = false;
   retromContentIoDepth = 0;
@@ -2628,11 +2675,23 @@ async function mountContentBridge(payload) {
       }))
     );
   }
+  if (Array.isArray(wiiFiles) && wiiFiles.length > 0) {
+    writeWiiTitleSaveFiles(
+      fs,
+      wiiFiles.map((entry) => ({
+        path: entry.path,
+        bytes: entry.bytes instanceof Uint8Array ? entry.bytes : new Uint8Array(entry.bytes),
+      }))
+    );
+  }
+  if (initialWiimoteState && api.setWiimoteState) {
+    api.setWiimoteState(initialWiimoteState);
+  }
 
   fs.mount(createContentIoFs(fs), { file: { name: safeName, reader } }, WORKERFS_MOUNT_DIR);
   mounted = true;
 
-  const isExecutable = /\.(?:dol|elf)$/i.test(safeName);
+  const isExecutable = /\.(?:dol|elf|wad)$/i.test(safeName);
   let discAccepted;
   try {
     discAccepted = Boolean(api.mountDisc(path));
@@ -2774,9 +2833,15 @@ async function saveCheckpointFiles() {
     throw new Error("DOLPHIN_SAVE_STATE_EMPTY");
   }
   const gcFiles = collectGcDirectoryFiles(fs, "/dolphin-user/GC");
+  const wiiFiles = collectWiiTitleSaveFiles(fs, "/dolphin-user/Wii/title");
   const stateCopy = stateBytes.buffer.slice(stateBytes.byteOffset, stateBytes.byteOffset + stateBytes.byteLength);
   const transfer = [stateCopy];
   const serializedGc = gcFiles.map((entry) => {
+    const ab = entry.bytes.buffer.slice(entry.bytes.byteOffset, entry.bytes.byteOffset + entry.bytes.byteLength);
+    transfer.push(ab);
+    return { path: entry.path, bytes: ab };
+  });
+  const serializedWii = wiiFiles.map((entry) => {
     const ab = entry.bytes.buffer.slice(entry.bytes.byteOffset, entry.bytes.byteOffset + entry.bytes.byteLength);
     transfer.push(ab);
     return { path: entry.path, bytes: ab };
@@ -2785,6 +2850,7 @@ async function saveCheckpointFiles() {
     saved: true,
     stateBytes: stateCopy,
     gcFiles: serializedGc,
+    wiiFiles: serializedWii,
     transfer,
   };
 }
@@ -3801,7 +3867,26 @@ function applyInputStateSnapshot(state, sentAtEpochMs, source) {
   return true;
 }
 
+function applyWiimoteStateSnapshot(state) {
+  if (!api?.setWiimoteState || !state) return false;
+  const generation = Number(state.generation) >>> 0;
+  if (generation && compareInputGenerations(generation, lastWiimoteStateGeneration) <= 0) {
+    return false;
+  }
+  if (generation) {
+    lastWiimoteStateGeneration = generation;
+  }
+  api.setWiimoteState(state);
+  return true;
+}
+
 function pollInputStateFromSab() {
+  if (wiimoteStateSabView && api?.setWiimoteState) {
+    const wiiSnap = readWiimoteStateSnapshot(wiimoteStateSabView);
+    if (wiiSnap) {
+      applyWiimoteStateSnapshot(wiiSnap);
+    }
+  }
   if (!inputStateSabView || !api?.setInputState) {
     return;
   }

@@ -49,11 +49,41 @@ test('retrom PPC WASM JIT perf overlay preserves safety invariants and stays str
   assert.match(patch, /DolphinWeb_CachedInterpreterLfd\([\s\S]*?FlushGatherPipeIfPending/);
   assert.match(patch, /DolphinWeb_CachedInterpreterFctiwz\([\s\S]*?FlushGatherPipeIfPending/);
 
-  // Paired-single scalar mul/madd snapshots FC[scalar_lane] before writing FD.ps0.
+  // Paired-single scalar mul/madd broadcasts FC[scalar_lane] via SIMD128 before writing FD (FD==FC safe).
   assert.match(
     patch,
-    /EmitStateLoadF64\(body, PsOffset\(layout, inst\.FC, scalar_lane\)\);\s*\n\+\s*EmitLocalSet\(body, 6\);/
+    /void EmitPairedSingleScalarMulAdd[\s\S]*?EmitLoadPsV128\(body, layout, inst\.FC\);[\s\S]*?EmitSimdOp\(body, 0x0du\);[\s\S]*?EmitStorePsV128Suffix\(body, layout, inst\.FD\);/
   );
+  // Bug 1/2 correctness invariants: CR forwarding on CTR+CR branches & back-edge cold-exit CR liveness.
+  assert.match(patch, /void EmitCrBit\([\s\S]*?std::optional<u32> cr_field = std::nullopt\)/);
+  assert.match(patch, /const auto edge_live_with_exits = \[&\]\(s32 tidx, s32 src_bi\)/);
+  // Fast-chaining return_call_indirect & full v128 FPR register cache + SIMD128 quantized psq_l.
+  assert.match(patch, /void EmitFastChainTailCall\([\s\S]*?0x13\);  \/\/ return_call_indirect/);
+  assert.match(patch, /void CancelWasmFastChainBudget\(\)/);
+  // Inline mtmsr/rfi fast-chain hazard safety: never tail-chain across MSR/feature_flags mutations.
+  assert.match(patch, /bool IsWasmFastChainHazardOp\(const PPCAnalyst::CodeOp& op\)/);
+  assert.match(
+    patch,
+    /if \(layout\.fast_chain_budget_addr != 0\)[\s\S]*?0x80000000u[\s\S]*?layout\.fast_chain_budget_addr/
+  );
+  assert.match(patch, /const bool block_chain_safe = internal_downcount_amount != 0 && !has_chain_hazard;/);
+  assert.match(patch, /if \(!block_chain_safe\)\s*\n\+\s*body\.push_back\(0x0f\);/);
+  assert.match(patch, /if \(!is_cyclic_loop && fast_chain_enabled && fuse_end_block_pre &&/);
+  assert.match(
+    patch,
+    /DolphinWeb_CachedInterpreterFastOsInterruptCall\([\s\S]*?\{\s*\n\+\s*CancelWasmFastChainBudget\(\);/
+  );
+  assert.match(patch, /!IsWasmFastChainHazardOp\(m_code_buffer\[0\]\)/);
+  assert.match(patch, /constexpr u32 WASM_F64_SCRATCH_LOCAL = WASM_SIMD_SCRATCH_LOCAL \+ 1;/);
+  assert.match(patch, /void EmitQuantizedLoadPairedFromLocal3\(/);
+  assert.match(patch, /void EmitQuantizedStorePairedToLocal3\(/);
+  assert.match(patch, /void EmitPsqGenericQuantized\(/);
+  assert.match(patch, /constexpr u32 WASM_XER_CA_LOCAL = 5;/);
+  assert.match(patch, /const bool allow_hot_single_op_chain =/);
+  assert.match(patch, /std::vector<bool> block_has_self_edge\(n, false\);/);
+  assert.match(patch, /if \(dispatch_targets\.size\(\) == 2\)/);
+  assert.match(patch, /u64 rpo_vis = u64\{1\};/);
+  assert.match(patch, /bool try_ram_float_fallback = false\)/);
 
   // mcrf (OPCD 19, SUBOP10 0) copies full 64-bit CR field directly (never falls into EmitCrLogical).
   assert.match(
@@ -78,10 +108,14 @@ test('retrom PPC WASM JIT perf overlay preserves safety invariants and stays str
   assert.match(patch, /raw_blocks\[i\]\.taken_idx != raw_blocks\[i\]\.fall_idx/);
   assert.match(patch, /spr == SPR_MMCR0 \|\| spr == SPR_MMCR1/);
 
-  // Extended CFG instruction safety: OPCD 19 bclr uses BO_2/BI_2/LK_3; lmw/stmw track RD/RS..31.
+  // Extended CFG instruction safety: OPCD 19 bclr uses BO_2/BI_2/LK_3; lmw/stmw track RD/RS..31;
+  // WasmFpAddressCache resets across CFG entry/abort/exit and single-block abort/exit so Wii MEM2
+  // EmitFpRamPaths never clobbers live GPR locals with borrowed slots from a prior block.
   assert.match(patch, /\(inst\.BO_2 & \(BO_DONT_CHECK_CONDITION \| BO_DONT_DECREMENT_FLAG\)\)/);
   assert.match(patch, /if \(op\.inst\.OPCD == 46 \|\| op\.inst\.OPCD == 47\)/);
   assert.match(patch, /const u32 first_r = op\.inst\.OPCD == 46 \? op\.inst\.RD : op\.inst\.RS;/);
+  const addrResets = patch.match(/\+\s*s_fp_state_locals\.addresses = \{\};/g) ?? [];
+  assert.ok(addrResets.length >= 5, `expected >= 5 s_fp_state_locals.addresses resets in 0002, got ${addrResets.length}`);
 
   // Direct-to-batch & 3-tier hot tables clear cleanly on Init() and ResetWasmBatches(), and
   // consume-once raw_pc_targets + prebatch_raw_seen verify 64-bit content hash and bound size.
@@ -98,8 +132,11 @@ test('retrom PPC WASM JIT perf overlay preserves safety invariants and stays str
   );
   assert.match(patch, /rit->second\.content_hash == raw_hash/);
 
-  // Strictly generic: no GameCube title IDs in the perf patch.
-  for (const gameId of ['GM8E01', 'GSAE01', 'PZLE01', 'GXXE01', 'GALE01', 'G4QE01']) {
+  // Strictly generic: no GameCube/Wii/VC title IDs in the perf patch.
+  for (const gameId of [
+    'GM8E01', 'GSAE01', 'PZLE01', 'GXXE01', 'GALE01', 'G4QE01',
+    'R3IJ01', 'R3ME01', 'R3MJ01', 'RM3E01', 'RM3J01', 'NAJ8', 'NAAE',
+  ]) {
     assert.equal(patch.includes(gameId), false, `patch must not branch on game ID ${gameId}`);
   }
 });
@@ -234,8 +271,10 @@ test('WebGPU async shader translation and GX pipeline compilation stay thread-sa
     /const u32 pcfg_flags = cull_all \| \(cfg\.usage == AbstractPipelineUsage::GX \? 0x2u : 0u\);/
   );
 
-  // Runtime config: AsynchronousSkipRendering + 2 compiler threads strictly for WebGPU-Real.
-  assert.match(coreSrc, /const bool async_webgpu_shaders = \(s_video_backend == "WebGPU-Real"\);/);
+  // Runtime config: SetVideoBackend("WebGPU-Real") normalizes s_video_backend to "WebGPU",
+  // and EnsureRuntime enables AsynchronousSkipRendering + 2 compiler threads strictly for "WebGPU".
+  assert.match(coreSrc, /if \(requested == "WebGPU-Real"\)\s*\n\s*\{\s*\n\s*s_video_backend = "WebGPU";/);
+  assert.match(coreSrc, /const bool async_webgpu_shaders = \(s_video_backend == "WebGPU"\);/);
   assert.match(
     coreSrc,
     /Config::SetBase\(Config::GFX_SHADER_COMPILATION_MODE,\s*\n\s*async_webgpu_shaders \? ShaderCompilationMode::AsynchronousSkipRendering\s*\n\s*: ShaderCompilationMode::Synchronous\);/
@@ -259,5 +298,98 @@ test('WebGPU async shader translation and GX pipeline compilation stay thread-sa
   for (const gameId of ['GM8E01', 'GSAE01', 'PZLE01', 'GXXE01', 'GALE01', 'G4QE01']) {
     assert.equal(asyncPatch.includes(gameId), false, `async shader patch must not branch on game ID ${gameId}`);
     assert.equal(workerSrc.includes(gameId), false, `discio worker must not branch on game ID ${gameId}`);
+  }
+});
+
+test('Wii region-free WAD fallback and Wii JIT perf patches stay strictly generic and preserve invariants', () => {
+  const wadPatch = readFileSync(
+    join(root, 'patches/dolphin-wasm/retrom/0007-retrom-wii-wad-region-fallback.patch'),
+    'utf8'
+  );
+  const jitWiiPatch = readFileSync(
+    join(root, 'patches/dolphin-wasm/retrom/0002-retrom-ppc-wasm-jit-perf.patch'),
+    'utf8'
+  );
+  const discBridgeSrc = readFileSync(join(root, 'retrom/disc-bridge.mjs'), 'utf8');
+
+  // 0007: Region-free WAD/NAND titles derive TV region from TMD title ID country byte before fallback.
+  assert.match(wadPatch, /if \(\*region == DiscIO::Region::Unknown\)/);
+  assert.match(
+    wadPatch,
+    /DiscIO::CountryCodeToRegion\(static_cast<u8>\(tmd\.GetTitleId\(\) & 0xff\),\s*\n\+\s*DiscIO::Platform::WiiWAD\)/
+  );
+
+  // 0008: Position-independent inline mftb, Wii MEM2 dcbz, byte-swap/logical ops, scaled Wii hot tables,
+  // and perfmon guard on ExecuteOneBlock hot path.
+  assert.match(jitWiiPatch, /u32 core_timing_globals_delta = 0;/);
+  assert.match(jitWiiPatch, /void EmitMftb\(/);
+  assert.match(jitWiiPatch, /if \(UseMem2Direct\(layout, 32\)\)/);
+  assert.match(jitWiiPatch, /if \(inst\.SUBOP10 == 790\)\s*\/\/ lhbrx/);
+  assert.match(jitWiiPatch, /if \(inst\.SUBOP10 == 918\)\s*\/\/ sthbrx/);
+  assert.match(jitWiiPatch, /if \(inst\.SUBOP10 == 534\)\s*\/\/ lwbrx/);
+  assert.match(jitWiiPatch, /if \(inst\.SUBOP10 == 662\)\s*\/\/ stwbrx/);
+  assert.match(jitWiiPatch, /case 284:\s*\/\/ eqvx/);
+  assert.match(jitWiiPatch, /case 412:\s*\/\/ orcx/);
+  assert.match(jitWiiPatch, /SUPER_HOT_TABLE_SIZE = 32768;/);
+  assert.match(jitWiiPatch, /SUPER_HOT_PROMOTE_CAP = 12288;/);
+  assert.match(jitWiiPatch, /struct L1DispatchCache/);
+  assert.match(jitWiiPatch, /s_super_sample_cd = 61u;/);
+  assert.match(jitWiiPatch, /bool has_leaf_return = false;/);
+  assert.match(jitWiiPatch, /if \(\(ppc_state\.feature_flags & FEATURE_FLAG_PERFMON\) != 0\) \[\[unlikely\]\]/);
+
+  // Waves 1b-5 generic JIT perf invariants: SIMD128 lfd/stfd/paired-psq, CTR/XER.SO locals,
+  // CFG/self-loop CR liveness & deferred/fused compare, byte-capped batching, 128-op self-loops,
+  // and self-loop hoisting unblocked under allow_interpret_fallback.
+  assert.match(jitWiiPatch, /constexpr u32 WASM_XER_SO_LOCAL =/);
+  assert.match(jitWiiPatch, /constexpr u32 WASM_CTR_LOCAL =/);
+  assert.match(jitWiiPatch, /constexpr u32 WASM_SIMD_SCRATCH_LOCAL =/);
+  assert.match(jitWiiPatch, /void EmitSimdBswap64\(/);
+  assert.match(jitWiiPatch, /void EmitSimdBswap32x2\(/);
+  assert.match(jitWiiPatch, /void EmitMaterializeDeferredCr\(/);
+  assert.match(jitWiiPatch, /bool fused_bool_cr = false;/);
+  assert.match(jitWiiPatch, /if \(write_npc \|\| ops\.size\(\) < 2 \|\| ops\.size\(\) > 128\)/);
+  assert.match(jitWiiPatch, /WASM_BATCH_MAX_FN_BYTES = 16384;/);
+  assert.match(jitWiiPatch, /bool loop_fp_state_hazard = !self_loop && allow_interpret_fallback;/);
+
+  // Disc bridge read-ahead slab cache for synchronous worker preads.
+  assert.match(discBridgeSrc, /SLAB_BYTES = 256 \* 1024/);
+  assert.match(discBridgeSrc, /MAX_SLABS = 16/);
+
+  // 0008: WebGPU texture blit/resolve flushes any open staged pass before PushBlitTexture,
+  // and WebGPU skips redundant XFB-to-RAM encode passes (matching upstream default).
+  const blitPatch = readFileSync(
+    join(root, 'patches/dolphin-wasm/retrom/0008-retrom-webgpu-blit-pass-flush.patch'),
+    'utf8'
+  );
+  const coreSrc = readFileSync(join(root, 'core/upstream/dolphin_web_core.cpp'), 'utf8');
+  assert.match(blitPatch, /void FlushOpenPassForBlit\(\) \{ EndPassIfOpen\(\); \}/);
+  const flushCalls = blitPatch.match(/FlushOpenPassForBlit\(\);/g) ?? [];
+  assert.equal(flushCalls.length, 2, `expected 2 FlushOpenPassForBlit calls, got ${flushCalls.length}`);
+  assert.match(
+    coreSrc,
+    /Config::SetBase\(Config::GFX_HACK_SKIP_XFB_COPY_TO_RAM,\s*\n\s*s_video_backend == "OGL" \|\| s_video_backend == "WebGPU"\);/
+  );
+
+  // 0009: WebGPU reverse-Z depth convention keeps fast-depth zCoord, per-pixel depth,
+  // EFB depth copies, and clear depth aligned with bSupportsReversedDepthRange=false
+  // (rawpos.z = 1 - z_gx; near=1.0, far=0.0, matching depthClearValue=0.0 and flipped compares).
+  const revZPatch = readFileSync(
+    join(root, 'patches/dolphin-wasm/retrom/0009-retrom-webgpu-reverse-z-depth-fog.patch'),
+    'utf8'
+  );
+  assert.match(revZPatch, /\+    if \(!host_config\.backend_reversed_depth_range\)\n       out\.Write\("\\tint zCoord = int\(\(1\.0 - rawpos\.z\) \* 16777216\.0\);\\n"\);/);
+  assert.match(revZPatch, /\+    if \(!host_config\.backend_reversed_depth_range\)\n       out\.Write\("  int zCoord = int\(\(1\.0 - rawpos\.z\) \* 16777216\.0\);\\n"\);/);
+  assert.match(revZPatch, /\+    if \(!g_backend_info\.bSupportsReversedDepthRange\)\n       code\.Write\("  tex_sample\.x = 1\.0 - tex_sample\.x;\\n"\);/);
+  assert.match(revZPatch, /\+    if \(!g_backend_info\.bSupportsReversedDepthRange\)\n       out\.Write\("  tex_sample\.x = 1\.0 - tex_sample\.x;\\n"\);/);
+
+  for (const gameId of [
+    'GM8E01', 'GSAE01', 'PZLE01', 'GXXE01', 'GALE01', 'G4QE01',
+    'JADE', 'NAJ8', 'RMCP01', 'RMCE01', 'SF8P01', 'SF8E01', 'R3ME01', 'R3IJ01', 'SB4E01', 'SMNE01'
+  ]) {
+    assert.equal(wadPatch.includes(gameId), false, `0007 patch must not branch on game ID ${gameId}`);
+    assert.equal(jitWiiPatch.includes(gameId), false, `0002 patch must not branch on game ID ${gameId}`);
+    assert.equal(blitPatch.includes(gameId), false, `0008 patch must not branch on game ID ${gameId}`);
+    assert.equal(revZPatch.includes(gameId), false, `0009 patch must not branch on game ID ${gameId}`);
+    assert.equal(discBridgeSrc.includes(gameId), false, `disc-bridge.mjs must not branch on game ID ${gameId}`);
   }
 });

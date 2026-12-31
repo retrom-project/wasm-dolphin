@@ -12,6 +12,8 @@ import {
 
 test('detectDiscExtension identifies GC formats strictly from magic bytes', () => {
   assert.equal(detectDiscExtension(new Uint8Array([0x01, 0xc0, 0x0b, 0xb1])), 'gcz');
+  assert.equal(detectDiscExtension(new Uint8Array([0x57, 0x42, 0x46, 0x53])), 'wbfs');
+  assert.equal(detectDiscExtension(new Uint8Array([0x00, 0x00, 0x00, 0x20, 0x49, 0x73, 0x00, 0x00])), 'wad');
   assert.equal(detectDiscExtension(new Uint8Array([0x52, 0x56, 0x5a, 0x01])), 'rvz');
   assert.equal(detectDiscExtension(new Uint8Array([0x57, 0x49, 0x41, 0x01])), 'wia');
   assert.equal(detectDiscExtension(new Uint8Array([0x43, 0x49, 0x53, 0x4f])), 'ciso');
@@ -78,6 +80,62 @@ test('attachContentBridge serves synchronous cross-thread reads including >1 MiB
     assert.equal(result.sampleEnd, backing[sizeBytes - 1]);
     assert.equal(result.tailLast, backing[sizeBytes - 1]);
     assert.ok(readCalls >= 3);
+  } finally {
+    bridge.close();
+  }
+});
+
+test('createWorkerContentReader coalesces sequential 32 KiB reads into 256 KiB aligned slabs', async () => {
+  const sizeBytes = 512 * 1024 + 1234;
+  const backing = new Uint8Array(sizeBytes);
+  for (let i = 0; i < backing.length; i += 1) {
+    backing[i] = (i * 17 + 3) & 0xff;
+  }
+  const calls = [];
+  const reader = {
+    sizeBytes,
+    async readInto(offset, target) {
+      calls.push([offset, target.byteLength]);
+      target.set(backing.subarray(offset, offset + target.byteLength));
+      return target.byteLength;
+    },
+  };
+  let fatalError = null;
+  const bridge = attachContentBridge(reader, (err) => { fatalError = err; });
+  try {
+    const workerCode = `
+      import { parentPort, workerData } from 'node:worker_threads';
+      import { createWorkerContentReader } from ${JSON.stringify(new URL('./disc-bridge.mjs', import.meta.url).href)};
+      const r = createWorkerContentReader(workerData.sab, workerData.sizeBytes);
+      const out = new Uint8Array(256 * 1024);
+      let ok = true;
+      for (let i = 0; i < 8; i += 1) {
+        const got = r.readSync(i * 32768, out, i * 32768, 32768);
+        if (got !== 32768) ok = false;
+      }
+      // Cross-slab read spanning 256 KiB boundary
+      const cross = new Uint8Array(1024);
+      const crossGot = r.readSync(256 * 1024 - 512, cross, 0, 1024);
+      parentPort.postMessage({ ok, crossGot, first: out[0], mid: out[131073], last: out[262143], cross0: cross[0], crossEnd: cross[1023] });
+    `;
+    const result = await new Promise((resolve, reject) => {
+      const worker = new Worker(workerCode, {
+        eval: true,
+        workerData: { sab: bridge.sab, sizeBytes },
+      });
+      worker.once('message', resolve);
+      worker.once('error', reject);
+    });
+    assert.equal(fatalError, null);
+    assert.equal(result.ok, true);
+    assert.equal(result.crossGot, 1024);
+    assert.equal(result.first, backing[0]);
+    assert.equal(result.mid, backing[131073]);
+    assert.equal(result.last, backing[262143]);
+    assert.equal(result.cross0, backing[256 * 1024 - 512]);
+    assert.equal(result.crossEnd, backing[256 * 1024 + 511]);
+    // 8 x 32 KiB reads hit 1 single 256 KiB slab, then cross-slab read fetches slab #1 = 2 total reads!
+    assert.deepEqual(calls, [[0, 256 * 1024], [256 * 1024, 256 * 1024]]);
   } finally {
     bridge.close();
   }

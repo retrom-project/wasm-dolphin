@@ -95,7 +95,7 @@ build_dir="${DOLPHIN_WASM_BUILD_DIR:-$root/.retrom-build/dolphin-wasm}"
 stage_out="${DOLPHIN_WASM_OUTPUT_DIR:-$root/.retrom-build/out}"
 mkdir -p "$build_dir" "$stage_out"
 
-wasm_flags="-O3 -pthread -msimd128 -flto -ffile-prefix-map=${root}=/src -fdebug-prefix-map=${root}=/src -ffile-prefix-map=${dolphin_dir}=/dolphin -fdebug-prefix-map=${dolphin_dir}=/dolphin -ffile-prefix-map=${build_dir}=/build -fdebug-prefix-map=${build_dir}=/build -DXXH_VECTOR=0 -DDOLPHIN_WEB_HOT_COUNTERS=0 -DDOLPHIN_WEB_INLINE_FAST_BRANCH=1 -DDOLPHIN_WEB_FALLBACK_MAP_DIAGNOSTICS=0 -DDOLPHIN_WEB_FALLBACK_MAP_BITS=16 -DDOLPHIN_WEB_DIRECT_WASM_BLOCK_DISPATCH=0"
+wasm_flags="-O3 -pthread -msimd128 -flto -ffile-prefix-map=${root}=/src -fdebug-prefix-map=${root}=/src -ffile-prefix-map=${dolphin_dir}=/dolphin -fdebug-prefix-map=${dolphin_dir}=/dolphin -ffile-prefix-map=${build_dir}=/build -fdebug-prefix-map=${build_dir}=/build -DXXH_VECTOR=0 -DDOLPHIN_WEB_HOT_COUNTERS=0 -DDOLPHIN_WEB_INLINE_FAST_BRANCH=1 -DDOLPHIN_WEB_FALLBACK_MAP_DIAGNOSTICS=0 -DDOLPHIN_WEB_FALLBACK_MAP_BITS=20 -DDOLPHIN_WEB_DIRECT_WASM_BLOCK_DISPATCH=0"
 
 emcmake cmake -S "$dolphin_dir" -B "$build_dir" -GNinja \
   -DCMAKE_BUILD_TYPE=Release \
