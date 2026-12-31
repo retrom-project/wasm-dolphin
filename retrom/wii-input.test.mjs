@@ -122,6 +122,27 @@ test('sampleStandardGamepadWii and mergeWiiPadAndKeyboard cover Nunchuk, Sideway
   assert.equal(motionPlus.wiimoteTiltX, -4096);
   assert.equal(motionPlus.wiimoteTiltY, 4096);
 
+  const motionPlusSolo = sampleStandardGamepadWii(
+    { connected: true, mapping: 'standard', buttons, axes: [-0.8, 0.8, 1, -1] },
+    'wiimote-motionplus'
+  );
+  assert.equal(motionPlusSolo.mode, WII_CONTROLLER_MODES['wiimote-motionplus']);
+  assert.equal(Boolean(motionPlusSolo.buttons & WIIMOTE_BUTTONS.LEFT), true);
+  assert.equal(Boolean(motionPlusSolo.buttons & WIIMOTE_BUTTONS.DOWN), true);
+  assert.equal(motionPlusSolo.nunchukX, 0x80);
+  assert.equal(motionPlusSolo.nunchukY, 0x80);
+  assert.equal(motionPlusSolo.wiimoteTiltX, 4096);
+  assert.equal(motionPlusSolo.wiimoteTiltY, 4096);
+
+  const motionPlusSoloKeys = mergeWiiPadAndKeyboard(
+    defaultWiimoteState('wiimote-motionplus'),
+    new Set(['KeyW', 'KeyD', 'KeyJ', 'KeyK'])
+  );
+  assert.equal(Boolean(motionPlusSoloKeys.buttons & WIIMOTE_BUTTONS.UP), true);
+  assert.equal(Boolean(motionPlusSoloKeys.buttons & WIIMOTE_BUTTONS.RIGHT), true);
+  assert.equal(motionPlusSoloKeys.wiimoteTiltX, -4096);
+  assert.equal(motionPlusSoloKeys.wiimoteTiltY, -4096);
+
   const merged = mergeWiiPadAndKeyboard(defaultWiimoteState('wiimote-nunchuk'), new Set(['KeyX', 'Space', 'KeyW']));
   assert.equal(Boolean(merged.buttons & WIIMOTE_BUTTONS.A), true);
   assert.equal(Boolean(merged.buttons & WIIMOTE_BUTTONS.SHAKE), true);

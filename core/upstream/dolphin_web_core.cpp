@@ -508,6 +508,7 @@ constexpr int WIIMOTE_MODE_SIDEWAYS = 3;
 constexpr int WIIMOTE_MODE_CLASSIC = 4;
 constexpr int WIIMOTE_MODE_MOTIONPLUS_NUNCHUK = 5;
 constexpr int WIIMOTE_MODE_NUNCHUK_MOTION = 6;
+constexpr int WIIMOTE_MODE_MOTIONPLUS = 7;
 
 constexpr std::uint32_t WII_BTN_A = 1u << 0;
 constexpr std::uint32_t WII_BTN_B = 1u << 1;
@@ -670,11 +671,11 @@ void EnsureRuntime()
   for (const char* nand_dir :
        {"import", "meta", "shared1", "shared2", "sys", "ticket", "title", "tmp"})
   {
-    CreateDirectoryIfNeeded(File::GetUserPath(D_WIIROOT_IDX) + nand_dir);
+    CreateDirectoryIfNeeded(File::GetUserPath(D_WIIROOT_IDX) + nand_dir + "/");
   }
   // Core::InitializeWiiRoot(use_temporary=true) puts the session NAND here
   // instead; create it so a deterministic run has somewhere to go too.
-  CreateDirectoryIfNeeded(File::GetUserPath(D_USER_IDX) + "WiiSession");
+  CreateDirectoryIfNeeded(File::GetUserPath(D_USER_IDX) + "WiiSession/");
 
   Config::Init();
   Config::AddLayer(ConfigLoaders::GenerateBaseConfigLoader());
@@ -1073,7 +1074,7 @@ void SetWiimoteState(int mode, std::uint32_t buttons, int ir_x_q12, int ir_y_q12
                      int nunchuk_tilt_y_q12, std::uint32_t generation)
 {
   WiimoteInputSnapshot next{};
-  next.mode = std::clamp(mode, WIIMOTE_MODE_DISABLED, WIIMOTE_MODE_NUNCHUK_MOTION);
+  next.mode = std::clamp(mode, WIIMOTE_MODE_DISABLED, WIIMOTE_MODE_MOTIONPLUS);
   next.buttons = buttons;
   next.ir_x_q12 = std::clamp(ir_x_q12, -4096, 4096);
   next.ir_y_q12 = std::clamp(ir_y_q12, -4096, 4096);
@@ -1141,7 +1142,9 @@ int DolphinWeb_BuildWiimoteDesiredState(unsigned int index,
   }
 
   Common::Vec3 accel = gravity_vec;
-  if (input.mode == WIIMOTE_MODE_NUNCHUK_MOTION || input.mode == WIIMOTE_MODE_MOTIONPLUS_NUNCHUK)
+  const bool has_motion_plus =
+      input.mode == WIIMOTE_MODE_MOTIONPLUS_NUNCHUK || input.mode == WIIMOTE_MODE_MOTIONPLUS;
+  if (input.mode == WIIMOTE_MODE_NUNCHUK_MOTION || has_motion_plus)
   {
     const float wx = static_cast<float>(input.wiimote_tilt_x_q12) / 4096.0f;
     const float wy = static_cast<float>(input.wiimote_tilt_y_q12) / 4096.0f;
@@ -1200,7 +1203,7 @@ int DolphinWeb_BuildWiimoteDesiredState(unsigned int index,
     target_state->camera_points = WiimoteEmu::DesiredWiimoteState::DEFAULT_CAMERA;
   }
 
-  if (input.mode == WIIMOTE_MODE_MOTIONPLUS_NUNCHUK)
+  if (has_motion_plus)
   {
     Common::Vec3 ang_vel = s_wiimote_tilt_state.angular_velocity;
     if (input.buttons & WII_BTN_SHAKE)

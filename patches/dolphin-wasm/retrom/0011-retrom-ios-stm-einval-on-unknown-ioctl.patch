@@ -1,0 +1,22 @@
+diff --git a/Source/Core/Core/IOS/STM/STM.cpp b/Source/Core/Core/IOS/STM/STM.cpp
+index e262fc4001..9e760a2274 100644
+--- a/Source/Core/Core/IOS/STM/STM.cpp
++++ b/Source/Core/Core/IOS/STM/STM.cpp
+@@ -71,7 +71,7 @@ std::optional<IPCReply> STMImmediateDevice::IOCtl(const IOCtlRequest& request)
+ 
+   default:
+     request.DumpUnknown(GetSystem(), GetDeviceName(), Common::Log::LogType::IOS_STM);
+-    return_value = IPC_UNKNOWN;
++    return_value = IPC_EINVAL;
+     break;
+   }
+ 
+@@ -86,7 +86,7 @@ STMEventHookDevice::~STMEventHookDevice()
+ std::optional<IPCReply> STMEventHookDevice::IOCtl(const IOCtlRequest& request)
+ {
+   if (request.request != IOCTL_STM_EVENTHOOK)
+-    return IPCReply(IPC_UNKNOWN);
++    return IPCReply(IPC_EINVAL);
+ 
+   if (s_event_hook_request)
+     return IPCReply(IPC_EEXIST);
