@@ -1,0 +1,23 @@
+diff --git a/Source/Core/DiscIO/VolumeWii.cpp b/Source/Core/DiscIO/VolumeWii.cpp
+index 8ee8396d41..ccc5d99a64 100644
+--- a/Source/Core/DiscIO/VolumeWii.cpp
++++ b/Source/Core/DiscIO/VolumeWii.cpp
+@@ -328,7 +328,17 @@ std::string VolumeWii::GetGameTDBID(const Partition& partition) const
+ 
+ Region VolumeWii::GetRegion() const
+ {
+-  return RegionCodeToRegion(m_reader->ReadSwapped<u32>(0x4E000));
++  const Region region = RegionCodeToRegion(m_reader->ReadSwapped<u32>(0x4E000));
++  if (region == Region::NTSC_J || region == Region::Unknown)
++  {
++    const std::string game_id = GetGameID();
++    if (game_id.size() >= 4 &&
++        CountryCodeToRegion(static_cast<u8>(game_id[3]), Platform::WiiDisc) == Region::NTSC_K)
++    {
++      return Region::NTSC_K;
++    }
++  }
++  return region;
+ }
+ 
+ std::map<Language, std::string> VolumeWii::GetLongNames() const

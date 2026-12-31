@@ -158,11 +158,21 @@ test('createRetromDolphin configures WebGPU and Software JIT/disable defaults cl
       assert.equal(cfg.ppcWasmJitForce, true);
       assert.equal(cfg.ppcWasmJitWarmupFrames, 8);
       assert.equal(cfg.wgpuDetachedPresenter, true);
+      assert.equal(cfg.wgpuUboPack, true);
+      assert.equal(cfg.wgpuGeometryPack, true);
+      assert.equal(cfg.wgpuStateCache, true);
+      assert.equal(cfg.wgpuUboCache, true);
+      assert.equal(cfg.wgpuMaxInFlightPresents, 1);
     } else {
       assert.equal(cfg.videoBackend, 'Software Renderer');
       assert.equal(cfg.ppcWasmJitForce, false);
       assert.equal(cfg.ppcWasmJitWarmupFrames, 300);
       assert.equal(cfg.detachedSoftware, true);
+      assert.equal(cfg.wgpuUboPack, false);
+      assert.equal(cfg.wgpuGeometryPack, false);
+      assert.equal(cfg.wgpuStateCache, false);
+      assert.equal(cfg.wgpuUboCache, false);
+      assert.equal(cfg.wgpuMaxInFlightPresents, 0);
     }
     await handle.stop();
     assert.equal(terminated, true);

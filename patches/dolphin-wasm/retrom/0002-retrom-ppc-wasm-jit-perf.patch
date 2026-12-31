@@ -76,7 +76,7 @@ index 0de434b..2c1d0fd 100644
  }
  
 diff --git a/Source/Core/Core/PowerPC/CachedInterpreter/CachedInterpreter.cpp b/Source/Core/Core/PowerPC/CachedInterpreter/CachedInterpreter.cpp
-index e714813..bc7255a 100644
+index e714813..b04d30a 100644
 --- a/Source/Core/Core/PowerPC/CachedInterpreter/CachedInterpreter.cpp
 +++ b/Source/Core/Core/PowerPC/CachedInterpreter/CachedInterpreter.cpp
 @@ -173,11 +173,13 @@ EM_JS(int, DolphinWeb_CachedInterpreterCompileWasmBlock,
@@ -221,7 +221,16 @@ index e714813..bc7255a 100644
  namespace
  {
  bool s_wasm_jit_enabled = false;
-@@ -584,7 +605,13 @@ u32 s_wasm_direct_tier_reject_count = 0;
+@@ -553,6 +574,8 @@ std::unordered_map<const CachedInterpreter*, DeferredJit::Queue> s_deferred_wasm
+ 
+ void RetryDeferredWasmBlocks(CachedInterpreter& cpu)
+ {
++  if (s_deferred_wasm_queues.empty())
++    return;
+   if (!s_wasm_jit_enabled)
+   {
+     s_deferred_wasm_queues.erase(&cpu);
+@@ -584,7 +607,13 @@ u32 s_wasm_direct_tier_reject_count = 0;
  // whole-block reject, so an adequate cap should eliminate the
  // §28bh short-block interpreter fallback that is the ~3× drain.
  // JIT cache cap is already 49152 (§28u) so memory headroom exists.
@@ -236,7 +245,7 @@ index e714813..bc7255a 100644
  bool s_ppc_block_profile_enabled = false;
  u32 s_ppc_profile_total_blocks = 0;
  u32 s_ppc_profile_sample_blocks = 0;
-@@ -789,6 +816,13 @@ struct OsInterruptFunctionSlot
+@@ -789,6 +818,13 @@ struct OsInterruptFunctionSlot
    u32 cycles_secondary = 0;
  };
  std::array<OsInterruptFunctionSlot, 4> s_os_interrupt_functions{};
@@ -250,7 +259,7 @@ index e714813..bc7255a 100644
  
  std::optional<OsInterruptInlineTarget> MatchOsInterruptFunctionAt(u32 start)
  {
-@@ -855,20 +889,38 @@ std::optional<OsInterruptInlineTarget> MatchOsInterruptFunctionAt(u32 start)
+@@ -855,20 +891,38 @@ std::optional<OsInterruptInlineTarget> MatchOsInterruptFunctionAt(u32 start)
  
  std::optional<OsInterruptInlineTarget> GetOsInterruptInlineTarget(u32 destination)
  {
@@ -296,7 +305,7 @@ index e714813..bc7255a 100644
    slot = {destination, match->cycles_primary, match->cycles_secondary};
    MarkOsInterruptModeVerified(match->mode);
    return match;
-@@ -958,7 +1010,7 @@ u64 SaturatingAddU64(u64 lhs, u64 rhs)
+@@ -958,7 +1012,7 @@ u64 SaturatingAddU64(u64 lhs, u64 rhs)
  void UpdatePerformanceMonitorIfNeeded(u32 cycles, u32 num_load_stores, u32 num_fp_inst,
                                        PowerPC::PowerPCState& ppc_state)
  {
@@ -305,7 +314,7 @@ index e714813..bc7255a 100644
      PowerPC::UpdatePerformanceMonitor(cycles, num_load_stores, num_fp_inst, ppc_state);
  }
  
-@@ -1877,40 +1929,68 @@ u32 DecodeMtsprIndex(UGeckoInstruction inst)
+@@ -1877,40 +1931,68 @@ u32 DecodeMtsprIndex(UGeckoInstruction inst)
    return (inst.SPRU << 5) | (inst.SPRL & 0x1f);
  }
  
@@ -380,7 +389,7 @@ index e714813..bc7255a 100644
  }
  
  bool DolphinWeb_CachedInterpreterCheckFpu(PowerPC::PowerPCState& ppc_state, u32 current_pc,
-@@ -1943,7 +2023,10 @@ bool DolphinWeb_CachedInterpreterCheckProgramOrDsi(PowerPC::PowerPCState& ppc_st
+@@ -1943,7 +2025,10 @@ bool DolphinWeb_CachedInterpreterCheckProgramOrDsi(PowerPC::PowerPCState& ppc_st
  extern "C" int DolphinWeb_CachedInterpreterLfs(int state_ptr, u32 address, u32 fd,
                                                  u32 current_pc, u32 downcount)
  {
@@ -391,7 +400,7 @@ index e714813..bc7255a 100644
    auto& ppc_state = *reinterpret_cast<PowerPC::PowerPCState*>(
        static_cast<std::uintptr_t>(state_ptr));
    if (DolphinWeb_CachedInterpreterCheckFpu(ppc_state, current_pc, downcount))
-@@ -1955,7 +2038,7 @@ extern "C" int DolphinWeb_CachedInterpreterLfs(int state_ptr, u32 address, u32 f
+@@ -1955,7 +2040,7 @@ extern "C" int DolphinWeb_CachedInterpreterLfs(int state_ptr, u32 address, u32 f
    }
    else
    {
@@ -400,7 +409,7 @@ index e714813..bc7255a 100644
      if ((ppc_state.Exceptions & EXCEPTION_DSI) == 0)
        ppc_state.ps[fd].Fill(ConvertToDouble(temp));
    }
-@@ -1966,7 +2049,10 @@ extern "C" int DolphinWeb_CachedInterpreterLfs(int state_ptr, u32 address, u32 f
+@@ -1966,7 +2051,10 @@ extern "C" int DolphinWeb_CachedInterpreterLfs(int state_ptr, u32 address, u32 f
  extern "C" int DolphinWeb_CachedInterpreterStfs(int state_ptr, u32 address, u32 fs,
                                                   u32 current_pc, u32 downcount)
  {
@@ -411,7 +420,7 @@ index e714813..bc7255a 100644
    auto& ppc_state = *reinterpret_cast<PowerPC::PowerPCState*>(
        static_cast<std::uintptr_t>(state_ptr));
    if (DolphinWeb_CachedInterpreterCheckFpu(ppc_state, current_pc, downcount))
-@@ -1978,8 +2064,7 @@ extern "C" int DolphinWeb_CachedInterpreterStfs(int state_ptr, u32 address, u32
+@@ -1978,8 +2066,7 @@ extern "C" int DolphinWeb_CachedInterpreterStfs(int state_ptr, u32 address, u32
    }
    else
    {
@@ -421,7 +430,7 @@ index e714813..bc7255a 100644
    }
  
    return DolphinWeb_CachedInterpreterCheckProgramOrDsi(ppc_state, current_pc, downcount) ? 1 : 0;
-@@ -1988,7 +2073,10 @@ extern "C" int DolphinWeb_CachedInterpreterStfs(int state_ptr, u32 address, u32
+@@ -1988,7 +2075,10 @@ extern "C" int DolphinWeb_CachedInterpreterStfs(int state_ptr, u32 address, u32
  extern "C" int DolphinWeb_CachedInterpreterLfd(int state_ptr, u32 address, u32 fd,
                                                  u32 current_pc, u32 downcount)
  {
@@ -432,7 +441,7 @@ index e714813..bc7255a 100644
    auto& ppc_state = *reinterpret_cast<PowerPC::PowerPCState*>(
        static_cast<std::uintptr_t>(state_ptr));
    if (DolphinWeb_CachedInterpreterCheckFpu(ppc_state, current_pc, downcount))
-@@ -2000,7 +2088,7 @@ extern "C" int DolphinWeb_CachedInterpreterLfd(int state_ptr, u32 address, u32 f
+@@ -2000,7 +2090,7 @@ extern "C" int DolphinWeb_CachedInterpreterLfd(int state_ptr, u32 address, u32 f
    }
    else
    {
@@ -441,7 +450,7 @@ index e714813..bc7255a 100644
      if ((ppc_state.Exceptions & EXCEPTION_DSI) == 0)
        ppc_state.ps[fd].SetPS0(temp);
    }
-@@ -2011,6 +2099,7 @@ extern "C" int DolphinWeb_CachedInterpreterLfd(int state_ptr, u32 address, u32 f
+@@ -2011,6 +2101,7 @@ extern "C" int DolphinWeb_CachedInterpreterLfd(int state_ptr, u32 address, u32 f
  extern "C" int DolphinWeb_CachedInterpreterFmr(int state_ptr, u32 fd, u32 fb, u32 current_pc,
                                                  u32 downcount)
  {
@@ -449,7 +458,7 @@ index e714813..bc7255a 100644
    ++s_wasm_fmr_call_count;
    auto& ppc_state = *reinterpret_cast<PowerPC::PowerPCState*>(
        static_cast<std::uintptr_t>(state_ptr));
-@@ -2024,15 +2113,18 @@ extern "C" int DolphinWeb_CachedInterpreterFmr(int state_ptr, u32 fd, u32 fb, u3
+@@ -2024,15 +2115,18 @@ extern "C" int DolphinWeb_CachedInterpreterFmr(int state_ptr, u32 fd, u32 fb, u3
  extern "C" int DolphinWeb_CachedInterpreterFctiwz(int state_ptr, u32 inst_hex, u32 current_pc,
                                                     u32 downcount, u32 unused)
  {
@@ -469,7 +478,7 @@ index e714813..bc7255a 100644
    return DolphinWeb_CachedInterpreterCheckProgramOrDsi(ppc_state, current_pc, downcount) ? 1 : 0;
  }
  
-@@ -2042,6 +2134,7 @@ extern "C" void DolphinWeb_CachedInterpreterFastCheckGatherPipe(int state_ptr, u
+@@ -2042,6 +2136,7 @@ extern "C" void DolphinWeb_CachedInterpreterFastCheckGatherPipe(int state_ptr, u
    (void)state_ptr;
    (void)unused_a;
    (void)unused_b;
@@ -477,7 +486,7 @@ index e714813..bc7255a 100644
    ++s_wasm_gpfifo_fastcheck_count;
    Core::System::GetInstance().GetGPFifo().FastCheckGatherPipe();
  }
-@@ -2050,6 +2143,7 @@ extern "C" int DolphinWeb_CachedInterpreterFastOsInterruptCall(int state_ptr, u3
+@@ -2050,6 +2145,7 @@ extern "C" int DolphinWeb_CachedInterpreterFastOsInterruptCall(int state_ptr, u3
                                                                 u32 mode, u32 cycles_primary,
                                                                 u32 cycles_secondary)
  {
@@ -485,7 +494,7 @@ index e714813..bc7255a 100644
    auto& system = Core::System::GetInstance();
    auto& ppc_state = *reinterpret_cast<PowerPC::PowerPCState*>(
        static_cast<std::uintptr_t>(state_ptr));
-@@ -2069,6 +2163,7 @@ extern "C" int DolphinWeb_CachedInterpreterFastOsInterruptCall(int state_ptr, u3
+@@ -2069,6 +2165,7 @@ extern "C" int DolphinWeb_CachedInterpreterFastOsInterruptCall(int state_ptr, u3
  
  extern "C" int DolphinWeb_CachedInterpreterFastMeleeInputStatusCall(int state_ptr, u32 current_pc)
  {
@@ -493,7 +502,7 @@ index e714813..bc7255a 100644
    auto& system = Core::System::GetInstance();
    auto& ppc_state = *reinterpret_cast<PowerPC::PowerPCState*>(
        static_cast<std::uintptr_t>(state_ptr));
-@@ -2082,6 +2177,7 @@ extern "C" int DolphinWeb_CachedInterpreterFastMeleeStatusCall(int state_ptr, u3
+@@ -2082,6 +2179,7 @@ extern "C" int DolphinWeb_CachedInterpreterFastMeleeStatusCall(int state_ptr, u3
  {
    (void)unused_a;
    (void)unused_b;
@@ -501,7 +510,7 @@ index e714813..bc7255a 100644
    auto& ppc_state = *reinterpret_cast<PowerPC::PowerPCState*>(
        static_cast<std::uintptr_t>(state_ptr));
    if (ExecuteFastMeleeStatusInline(ppc_state, current_pc))
-@@ -2098,6 +2194,7 @@ extern "C" int DolphinWeb_CachedInterpreterFastMeleeServicePollCall(int state_pt
+@@ -2098,6 +2196,7 @@ extern "C" int DolphinWeb_CachedInterpreterFastMeleeServicePollCall(int state_pt
  {
    (void)unused_a;
    (void)unused_b;
@@ -509,7 +518,7 @@ index e714813..bc7255a 100644
    auto& ppc_state = *reinterpret_cast<PowerPC::PowerPCState*>(
        static_cast<std::uintptr_t>(state_ptr));
    if (ExecuteFastMeleeServicePollInline(ppc_state, current_pc))
-@@ -2303,9 +2400,11 @@ bool TryFastPairedQuantizedMemory(Core::System& system, PowerPC::PowerPCState& p
+@@ -2303,9 +2402,11 @@ bool TryFastPairedQuantizedMemory(Core::System& system, PowerPC::PowerPCState& p
  extern "C" int DolphinWeb_CachedInterpreterFpOp(int state_ptr, u32 inst_hex, u32 current_pc,
                                                   u32 downcount, u32 unused)
  {
@@ -521,7 +530,7 @@ index e714813..bc7255a 100644
    auto& interpreter = system.GetInterpreter();
    auto& ppc_state = *reinterpret_cast<PowerPC::PowerPCState*>(
        static_cast<std::uintptr_t>(state_ptr));
-@@ -2358,9 +2457,11 @@ extern "C" int DolphinWeb_CachedInterpreterFpOp(int state_ptr, u32 inst_hex, u32
+@@ -2358,9 +2459,11 @@ extern "C" int DolphinWeb_CachedInterpreterFpOp(int state_ptr, u32 inst_hex, u32
  extern "C" int DolphinWeb_CachedInterpreterSystem(int state_ptr, u32 inst_hex, u32 current_pc,
                                                     u32 downcount, u32 unused)
  {
@@ -533,7 +542,7 @@ index e714813..bc7255a 100644
    auto& ppc_state = *reinterpret_cast<PowerPC::PowerPCState*>(
        static_cast<std::uintptr_t>(state_ptr));
    const UGeckoInstruction inst{inst_hex};
-@@ -2572,7 +2673,9 @@ extern "C" int DolphinWeb_CachedInterpreterSystem(int state_ptr, u32 inst_hex, u
+@@ -2572,7 +2675,9 @@ extern "C" int DolphinWeb_CachedInterpreterSystem(int state_ptr, u32 inst_hex, u
  extern "C" int DolphinWeb_CachedInterpreterInterpret(int state_ptr, u32 current_pc, u32 inst_hex,
                                                        int write_pc, u32 downcount)
  {
@@ -543,7 +552,7 @@ index e714813..bc7255a 100644
    auto& interpreter = system.GetInterpreter();
    auto& ppc_state = *reinterpret_cast<PowerPC::PowerPCState*>(
        static_cast<std::uintptr_t>(state_ptr));
-@@ -2651,6 +2754,22 @@ void EmitI32Leb(std::vector<u8>& bytes, s32 value)
+@@ -2651,6 +2756,22 @@ void EmitI32Leb(std::vector<u8>& bytes, s32 value)
    }
  }
  
@@ -566,7 +575,7 @@ index e714813..bc7255a 100644
  void EmitSection(std::vector<u8>& bytes, u8 id, std::span<const u8> content)
  {
    bytes.push_back(id);
-@@ -2677,6 +2796,128 @@ void EmitEnvFunctionImport(std::vector<u8>& imports, std::string_view name, u32
+@@ -2677,6 +2798,129 @@ void EmitEnvFunctionImport(std::vector<u8>& imports, std::string_view name, u32
    EmitU32Leb(imports, type_index);
  }
  
@@ -587,6 +596,7 @@ index e714813..bc7255a 100644
 +  u64 epoch = 0;
 +  u32 features = 0;
 +  u32 hop_budget = 0;
++  u32 feature_mismatch_streak = 0;
 +  std::array<WasmFastChainSlot, WASM_FAST_CHAIN_SIZE> slots{};
 +};
 +static WasmFastChainState s_wasm_fast_chain;
@@ -695,7 +705,7 @@ index e714813..bc7255a 100644
  struct WasmStateLayout
  {
    u32 npc_offset;
-@@ -2700,7 +2941,59 @@ struct WasmStateLayout
+@@ -2700,7 +2944,59 @@ struct WasmStateLayout
    u32 l1_size;
    u32 exram_base = 0;
    u32 exram_size_real = 0;
@@ -755,7 +765,7 @@ index e714813..bc7255a 100644
  };
  
  constexpr u32 WASM_IMPORT_FASTCHECK_GPFIFO_INDEX = 14;
-@@ -2724,6 +3017,12 @@ void EmitLocalSet(std::vector<u8>& body, u32 index)
+@@ -2724,6 +3020,12 @@ void EmitLocalSet(std::vector<u8>& body, u32 index)
    EmitU32Leb(body, index);
  }
  
@@ -768,7 +778,7 @@ index e714813..bc7255a 100644
  // ─── §28cx C1: GPR register cache in WASM locals ───────────────────────────
  // Keep PowerPC GPRs in WASM locals across a block instead of reloading them
  // from the guest-state struct on every access. The prior §28by "regalloc" only
-@@ -2782,7 +3081,7 @@ struct WasmFpAddressCache
+@@ -2782,7 +3084,7 @@ struct WasmFpAddressCache
        return 1 + (inst.UIMM & 3);
      case 56:  // psq_l
      case 60:  // psq_st
@@ -777,7 +787,7 @@ index e714813..bc7255a 100644
      default:
        return 0;
      }
-@@ -2871,6 +3170,24 @@ inline void InvalidateFpStateLocals()
+@@ -2871,6 +3173,24 @@ inline void InvalidateFpStateLocals()
    ++s_fp_state_locals.invalidations;
  }
  
@@ -802,7 +812,7 @@ index e714813..bc7255a 100644
  // Pushes a nonzero i32 when MSR.FP is set.
  void EmitMsrFpAvailable(std::vector<u8>& body, u32 msr_offset);
  
-@@ -2903,6 +3220,161 @@ struct WasmFastmemHoistPlan
+@@ -2903,6 +3223,161 @@ struct WasmFastmemHoistPlan
  };
  static WasmFastmemHoistPlan s_fmh_plan;
  
@@ -964,7 +974,7 @@ index e714813..bc7255a 100644
  inline bool RegCacheGprIndex(u32 offset, u32* out_index)
  {
    if (!s_gpr_rc.active || offset < s_gpr_rc.gpr_base)
-@@ -2919,36 +3391,46 @@ inline bool RegCacheGprIndex(u32 offset, u32* out_index)
+@@ -2919,36 +3394,46 @@ inline bool RegCacheGprIndex(u32 offset, u32* out_index)
  // block-end return. Dirty stays set on purpose (see struct comment).
  void EmitRegCacheFlushDirty(std::vector<u8>& body)
  {
@@ -1031,7 +1041,7 @@ index e714813..bc7255a 100644
  }
  
  // Reload only the GPRs a known op writes (its regsOut) — used after calls whose
-@@ -2977,6 +3459,20 @@ void EmitI32Const(std::vector<u8>& body, u32 value)
+@@ -2977,6 +3462,20 @@ void EmitI32Const(std::vector<u8>& body, u32 value)
    EmitI32Leb(body, static_cast<s32>(value));
  }
  
@@ -1052,7 +1062,7 @@ index e714813..bc7255a 100644
  void EmitF64ConstBits(std::vector<u8>& body, u64 bits)
  {
    body.push_back(0x44);
-@@ -3016,11 +3512,46 @@ bool IsDirectSimpleMtspr(u32 index)
+@@ -3016,11 +3515,46 @@ bool IsDirectSimpleMtspr(u32 index)
  {
    return index == SPR_LR || index == SPR_CTR || index == SPR_SRR0 || index == SPR_SRR1 ||
           (index >= SPR_SPRG0 && index <= SPR_SPRG3) ||
@@ -1100,7 +1110,7 @@ index e714813..bc7255a 100644
    u32 gpr_index;
    if (RegCacheGprIndex(offset, &gpr_index) && s_gpr_rc.present[gpr_index])
    {
-@@ -3068,8 +3599,48 @@ void EmitFillFpStateLocal(std::vector<u8>& body, u32 offset)
+@@ -3068,8 +3602,48 @@ void EmitFillFpStateLocal(std::vector<u8>& body, u32 offset)
    s_fp_state_locals.valid[slot] = true;
  }
  
@@ -1149,7 +1159,7 @@ index e714813..bc7255a 100644
    ++s_wasm_emit_state_load_f64_count;
    EmitLocalGet(body, 0);
    body.push_back(0x2b);
-@@ -3079,6 +3650,14 @@ void EmitStateLoadF64(std::vector<u8>& body, u32 offset)
+@@ -3079,6 +3653,14 @@ void EmitStateLoadF64(std::vector<u8>& body, u32 offset)
  
  void EmitStateLoadI64(std::vector<u8>& body, u32 offset)
  {
@@ -1164,7 +1174,7 @@ index e714813..bc7255a 100644
    ++s_wasm_emit_state_load_i64_count;
    EmitLocalGet(body, 0);
    body.push_back(0x29);
-@@ -3088,6 +3667,12 @@ void EmitStateLoadI64(std::vector<u8>& body, u32 offset)
+@@ -3088,6 +3670,12 @@ void EmitStateLoadI64(std::vector<u8>& body, u32 offset)
  
  void EmitStateLoadU8(std::vector<u8>& body, u32 offset)
  {
@@ -1177,7 +1187,7 @@ index e714813..bc7255a 100644
    EmitLocalGet(body, 0);
    body.push_back(0x2d);
    body.push_back(0x00);
-@@ -3109,6 +3694,19 @@ void EmitStateStoreU32Prefix(std::vector<u8>& body)
+@@ -3109,6 +3697,19 @@ void EmitStateStoreU32Prefix(std::vector<u8>& body)
  
  void EmitStateStoreU32Suffix(std::vector<u8>& body, u32 offset)
  {
@@ -1197,7 +1207,7 @@ index e714813..bc7255a 100644
    u32 gpr_index;
    if (RegCacheGprIndex(offset, &gpr_index) && s_gpr_rc.present[gpr_index])
    {
-@@ -3140,6 +3738,19 @@ void EmitStateStoreU32Suffix(std::vector<u8>& body, u32 offset)
+@@ -3140,6 +3741,19 @@ void EmitStateStoreU32Suffix(std::vector<u8>& body, u32 offset)
  
  void EmitStateStoreF64Suffix(std::vector<u8>& body, u32 offset)
  {
@@ -1217,7 +1227,7 @@ index e714813..bc7255a 100644
    ++s_wasm_emit_state_store_f64_count;
    body.push_back(0x39);
    body.push_back(0x03);
-@@ -3148,6 +3759,20 @@ void EmitStateStoreF64Suffix(std::vector<u8>& body, u32 offset)
+@@ -3148,6 +3762,20 @@ void EmitStateStoreF64Suffix(std::vector<u8>& body, u32 offset)
  
  void EmitStateStoreI64Suffix(std::vector<u8>& body, u32 offset)
  {
@@ -1238,7 +1248,7 @@ index e714813..bc7255a 100644
    ++s_wasm_emit_state_store_i64_count;
    body.push_back(0x37);
    body.push_back(0x03);
-@@ -3156,6 +3781,14 @@ void EmitStateStoreI64Suffix(std::vector<u8>& body, u32 offset)
+@@ -3156,6 +3784,14 @@ void EmitStateStoreI64Suffix(std::vector<u8>& body, u32 offset)
  
  void EmitStateStoreU8Suffix(std::vector<u8>& body, u32 offset)
  {
@@ -1253,7 +1263,7 @@ index e714813..bc7255a 100644
    body.push_back(0x3a);
    body.push_back(0x00);
    EmitU32Leb(body, offset);
-@@ -3248,6 +3881,29 @@ inline bool ShouldSkipGprStore(const PPCAnalyst::CodeOp& op, u32 rd)
+@@ -3248,6 +3884,29 @@ inline bool ShouldSkipGprStore(const PPCAnalyst::CodeOp& op, u32 rd)
           op.gprDiscardable[rd];
  }
  
@@ -1283,7 +1293,7 @@ index e714813..bc7255a 100644
  void EmitStoreCrField(std::vector<u8>& body, const WasmStateLayout& layout, u32 cr_field,
                        u32 ppc_cr)
  {
-@@ -3269,24 +3925,27 @@ void EmitStoreCrField(std::vector<u8>& body, const WasmStateLayout& layout, u32
+@@ -3269,24 +3928,27 @@ void EmitStoreCrField(std::vector<u8>& body, const WasmStateLayout& layout, u32
    body.push_back(0x74);
    body.push_back(0x72);
    EmitStateStoreU32Suffix(body, field_offset + sizeof(u32));
@@ -1317,7 +1327,7 @@ index e714813..bc7255a 100644
    EmitI32Const(body, PowerPC::CR_LT * sizeof(u64));
    EmitI32Const(body, PowerPC::CR_GT * sizeof(u64));
    EmitI32Const(body, PowerPC::CR_EQ * sizeof(u64));
-@@ -3299,12 +3958,26 @@ bool TryEmitCompactIntegerCompare(std::vector<u8>& body, const WasmStateLayout&
+@@ -3299,12 +3961,26 @@ bool TryEmitCompactIntegerCompare(std::vector<u8>& body, const WasmStateLayout&
    body.push_back(is_signed ? 0x48 : 0x49);  // i32.lt_s / i32.lt_u
    body.push_back(0x1b);                     // select LT or the previous result
  
@@ -1349,7 +1359,7 @@ index e714813..bc7255a 100644
    body.push_back(0x22);  // local.tee
    EmitU32Leb(body, WASM_CR_OFFSET_LOCAL);
  
-@@ -3314,6 +3987,7 @@ bool TryEmitCompactIntegerCompare(std::vector<u8>& body, const WasmStateLayout&
+@@ -3314,6 +3990,7 @@ bool TryEmitCompactIntegerCompare(std::vector<u8>& body, const WasmStateLayout&
    EmitU32Leb(body, static_cast<u32>(reinterpret_cast<std::uintptr_t>(table)));
    EmitStateStoreI64Suffix(body, CrFieldOffset(layout, field));
    s_wasm_cr_field = field;
@@ -1357,7 +1367,7 @@ index e714813..bc7255a 100644
    return true;
  }
  
-@@ -3343,6 +4017,13 @@ void EmitCompareImmediate(std::vector<u8>& body, const WasmStateLayout& layout,
+@@ -3343,6 +4020,13 @@ void EmitCompareImmediate(std::vector<u8>& body, const WasmStateLayout& layout,
  
  void EmitUpdateCr0FromLocal(std::vector<u8>& body, const WasmStateLayout& layout, u32 local_index)
  {
@@ -1371,7 +1381,7 @@ index e714813..bc7255a 100644
    EmitLocalGet(body, local_index);
    EmitI32Const(body, 0);
    if (TryEmitCompactIntegerCompare(body, layout, 0, true))
-@@ -3416,8 +4097,19 @@ void EmitCompareRegister(std::vector<u8>& body, const WasmStateLayout& layout,
+@@ -3416,8 +4100,19 @@ void EmitCompareRegister(std::vector<u8>& body, const WasmStateLayout& layout,
    body.push_back(0x0b);
  }
  
@@ -1392,7 +1402,7 @@ index e714813..bc7255a 100644
    const u32 field_offset = CrFieldOffset(layout, bit >> 2);
    switch (bit & 3)
    {
-@@ -3537,6 +4229,7 @@ void EmitStoreCrFieldFromPpcLocal(std::vector<u8>& body, const WasmStateLayout&
+@@ -3537,6 +4232,7 @@ void EmitStoreCrFieldFromPpcLocal(std::vector<u8>& body, const WasmStateLayout&
    body.push_back(0x72);
  
    EmitStateStoreU32Suffix(body, field_offset + sizeof(u32));
@@ -1400,7 +1410,7 @@ index e714813..bc7255a 100644
  }
  
  void EmitMtcrf(std::vector<u8>& body, const WasmStateLayout& layout, UGeckoInstruction inst)
-@@ -3621,7 +4314,7 @@ void EmitCrLogical(std::vector<u8>& body, const WasmStateLayout& layout, UGeckoI
+@@ -3621,7 +4317,7 @@ void EmitCrLogical(std::vector<u8>& body, const WasmStateLayout& layout, UGeckoI
  }
  
  void EmitSystemCall(std::vector<u8>& body, const PPCAnalyst::CodeOp& op, u32 downcount);
@@ -1409,7 +1419,7 @@ index e714813..bc7255a 100644
                               const OsInterruptInlineTarget& target);
  void EmitFastMeleeInputStatusCall(std::vector<u8>& body, u32 current_pc);
  void EmitFastMeleeStatusCall(std::vector<u8>& body, u32 current_pc, u32 downcount);
-@@ -3661,6 +4354,20 @@ void EmitApplyMsrFromLocal(std::vector<u8>& body, const WasmStateLayout& layout,
+@@ -3661,6 +4357,20 @@ void EmitApplyMsrFromLocal(std::vector<u8>& body, const WasmStateLayout& layout,
    body.push_back(0x71);
    body.push_back(0x72);
    EmitStateStoreU32Suffix(body, layout.feature_flags_offset);
@@ -1430,7 +1440,7 @@ index e714813..bc7255a 100644
  }
  
  void EmitPendingPageTableUpdateForMsrLocal(std::vector<u8>& body, const WasmStateLayout& layout,
-@@ -3755,12 +4462,15 @@ void EmitConditionalBranch(std::vector<u8>& body, const WasmStateLayout& layout,
+@@ -3755,12 +4465,15 @@ void EmitConditionalBranch(std::vector<u8>& body, const WasmStateLayout& layout,
      return;
    }
  
@@ -1447,7 +1457,7 @@ index e714813..bc7255a 100644
      EmitStateStoreU32Suffix(body, ctr_offset);
    }
  
-@@ -3770,7 +4480,10 @@ void EmitConditionalBranch(std::vector<u8>& body, const WasmStateLayout& layout,
+@@ -3770,7 +4483,10 @@ void EmitConditionalBranch(std::vector<u8>& body, const WasmStateLayout& layout,
    }
    else
    {
@@ -1459,7 +1469,7 @@ index e714813..bc7255a 100644
      EmitI32Const(body, 0);
      body.push_back(0x47);
      EmitI32Const(body, (inst.BO >> 1) & 1);
-@@ -3785,7 +4498,7 @@ void EmitConditionalBranch(std::vector<u8>& body, const WasmStateLayout& layout,
+@@ -3785,7 +4501,7 @@ void EmitConditionalBranch(std::vector<u8>& body, const WasmStateLayout& layout,
    }
    else
    {
@@ -1468,7 +1478,7 @@ index e714813..bc7255a 100644
      EmitI32Const(body, (inst.BO >> 3) & 1);
      body.push_back(0x46);
    }
-@@ -3813,7 +4526,8 @@ void EmitConditionalBranch(std::vector<u8>& body, const WasmStateLayout& layout,
+@@ -3813,7 +4529,8 @@ void EmitConditionalBranch(std::vector<u8>& body, const WasmStateLayout& layout,
  }
  
  void EmitBranchRegisterCondition(std::vector<u8>& body, const WasmStateLayout& layout,
@@ -1478,7 +1488,7 @@ index e714813..bc7255a 100644
  {
    if (check_counter)
    {
-@@ -3839,7 +4553,7 @@ void EmitBranchRegisterCondition(std::vector<u8>& body, const WasmStateLayout& l
+@@ -3839,7 +4556,7 @@ void EmitBranchRegisterCondition(std::vector<u8>& body, const WasmStateLayout& l
    }
    else
    {
@@ -1487,7 +1497,7 @@ index e714813..bc7255a 100644
      EmitI32Const(body, (inst.BO_2 >> 3) & 1);
      body.push_back(0x46);
    }
-@@ -3855,6 +4569,21 @@ void EmitBranchToRegister(std::vector<u8>& body, const WasmStateLayout& layout,
+@@ -3855,6 +4572,21 @@ void EmitBranchToRegister(std::vector<u8>& body, const WasmStateLayout& layout,
    const u32 ctr_offset = SprOffset(layout, SPR_CTR);
    const u32 lr_offset = SprOffset(layout, SPR_LR);
  
@@ -1509,7 +1519,7 @@ index e714813..bc7255a 100644
    if (check_counter && (inst.BO_2 & BO_DONT_DECREMENT_FLAG) == 0)
    {
      EmitStateStoreU32Prefix(body);
-@@ -3888,7 +4617,7 @@ void EmitUnconditionalBranch(std::vector<u8>& body, const WasmStateLayout& layou
+@@ -3888,7 +4620,7 @@ void EmitUnconditionalBranch(std::vector<u8>& body, const WasmStateLayout& layou
    const UGeckoInstruction inst = op.inst;
    if (const auto os_interrupt_target = GetDirectBranchOsInterruptTarget(inst, op.address))
    {
@@ -1518,7 +1528,7 @@ index e714813..bc7255a 100644
      return;
    }
    if (IsDirectBranchLinkTo(inst, op.address, MELEE_INPUT_STATUS_PC))
-@@ -4251,11 +4980,13 @@ void EmitFastCheckGatherPipeIfFull(std::vector<u8>& body, const WasmStateLayout&
+@@ -4251,11 +4983,13 @@ void EmitFastCheckGatherPipeIfFull(std::vector<u8>& body, const WasmStateLayout&
    body.push_back(0x4f);
    body.push_back(0x04);
    body.push_back(0x40);
@@ -1532,7 +1542,7 @@ index e714813..bc7255a 100644
    body.push_back(0x0b);
  }
  
-@@ -4297,15 +5028,17 @@ void EmitGatherPipeIntStore(std::vector<u8>& body, const WasmStateLayout& layout
+@@ -4297,15 +5031,17 @@ void EmitGatherPipeIntStore(std::vector<u8>& body, const WasmStateLayout& layout
    EmitStateLoadU32(body, layout.gather_pipe_ptr_offset);
    EmitStateLoadU32(body, layout.gather_pipe_base_ptr_offset);
    body.push_back(0x6b);  // i32.sub
@@ -1551,7 +1561,7 @@ index e714813..bc7255a 100644
    body.push_back(0x0b);
  }
  
-@@ -4323,11 +5056,13 @@ void EmitIntStoreSlowPath(std::vector<u8>& body, const WasmStateLayout& layout,
+@@ -4323,11 +5059,13 @@ void EmitIntStoreSlowPath(std::vector<u8>& body, const WasmStateLayout& layout,
      EmitGatherPipeIntStore(body, layout, size);
      body.push_back(0x05);
    }
@@ -1565,7 +1575,7 @@ index e714813..bc7255a 100644
    if (gather_pipe)
      body.push_back(0x0b);
  }
-@@ -4396,10 +5131,12 @@ void EmitMem2DirectIf(std::vector<u8>& body, const WasmStateLayout& layout, u32
+@@ -4396,10 +5134,12 @@ void EmitMem2DirectIf(std::vector<u8>& body, const WasmStateLayout& layout, u32
  
  void EmitReadSlowCall(std::vector<u8>& body, u32 import_index)
  {
@@ -1578,7 +1588,7 @@ index e714813..bc7255a 100644
  }
  
  // Share the actual load/store and byte swap. Use the MEM1 base as a
-@@ -4481,12 +5218,10 @@ void EmitReadU32MaybeDirect(std::vector<u8>& body, const WasmStateLayout& layout
+@@ -4481,12 +5221,10 @@ void EmitReadU32MaybeDirect(std::vector<u8>& body, const WasmStateLayout& layout
    body.push_back(0x4d);
    body.push_back(0x04);
    body.push_back(0x7f);
@@ -1592,7 +1602,7 @@ index e714813..bc7255a 100644
    EmitLocalSet(body, 2);
    EmitBswap32FromLocal(body, 2);
    body.push_back(0x05);
-@@ -4523,12 +5258,10 @@ void EmitReadU8MaybeDirect(std::vector<u8>& body, const WasmStateLayout& layout)
+@@ -4523,12 +5261,10 @@ void EmitReadU8MaybeDirect(std::vector<u8>& body, const WasmStateLayout& layout)
    body.push_back(0x4d);
    body.push_back(0x04);
    body.push_back(0x7f);
@@ -1606,7 +1616,7 @@ index e714813..bc7255a 100644
    body.push_back(0x05);
    if (UseMem2Direct(layout, sizeof(u8)))
    {
-@@ -4561,12 +5294,10 @@ void EmitReadU16MaybeDirect(std::vector<u8>& body, const WasmStateLayout& layout
+@@ -4561,12 +5297,10 @@ void EmitReadU16MaybeDirect(std::vector<u8>& body, const WasmStateLayout& layout
    body.push_back(0x4d);
    body.push_back(0x04);
    body.push_back(0x7f);
@@ -1620,7 +1630,7 @@ index e714813..bc7255a 100644
    EmitLocalSet(body, 2);
    EmitBswap16FromLocal(body, 2);
    body.push_back(0x05);
-@@ -4591,10 +5322,7 @@ void EmitReadU16MaybeDirect(std::vector<u8>& body, const WasmStateLayout& layout
+@@ -4591,10 +5325,7 @@ void EmitReadU16MaybeDirect(std::vector<u8>& body, const WasmStateLayout& layout
  
  void EmitSignExtendI16(std::vector<u8>& body)
  {
@@ -1632,7 +1642,7 @@ index e714813..bc7255a 100644
  }
  
  void EmitReadS16MaybeDirect(std::vector<u8>& body, const WasmStateLayout& layout)
-@@ -4619,13 +5347,11 @@ void EmitWriteU32MaybeDirect(std::vector<u8>& body, const WasmStateLayout& layou
+@@ -4619,13 +5350,11 @@ void EmitWriteU32MaybeDirect(std::vector<u8>& body, const WasmStateLayout& layou
    body.push_back(0x40);
    EmitBswap32FromLocal(body, 2);
    EmitLocalSet(body, 2);
@@ -1647,7 +1657,7 @@ index e714813..bc7255a 100644
    body.push_back(0x05);
    if (UseMem2Direct(layout, sizeof(u32)))
    {
-@@ -4659,13 +5385,11 @@ void EmitWriteU8MaybeDirect(std::vector<u8>& body, const WasmStateLayout& layout
+@@ -4659,13 +5388,11 @@ void EmitWriteU8MaybeDirect(std::vector<u8>& body, const WasmStateLayout& layout
    body.push_back(0x4d);
    body.push_back(0x04);
    body.push_back(0x40);
@@ -1662,7 +1672,7 @@ index e714813..bc7255a 100644
    body.push_back(0x05);
    if (UseMem2Direct(layout, sizeof(u8)))
    {
-@@ -4701,13 +5425,11 @@ void EmitWriteU16MaybeDirect(std::vector<u8>& body, const WasmStateLayout& layou
+@@ -4701,13 +5428,11 @@ void EmitWriteU16MaybeDirect(std::vector<u8>& body, const WasmStateLayout& layou
    body.push_back(0x40);
    EmitBswap16FromLocal(body, 2);
    EmitLocalSet(body, 2);
@@ -1677,7 +1687,7 @@ index e714813..bc7255a 100644
    body.push_back(0x05);
    if (UseMem2Direct(layout, sizeof(u16)))
    {
-@@ -4840,7 +5562,21 @@ void EmitSystemCall(std::vector<u8>& body, const PPCAnalyst::CodeOp& op, u32 dow
+@@ -4840,7 +5565,21 @@ void EmitSystemCall(std::vector<u8>& body, const PPCAnalyst::CodeOp& op, u32 dow
    EmitU32Leb(body, 10);
    EmitImportedHaltCheck(body);
    InvalidateFpStateLocals();  // the helper may write MSR, HID2 or a GQR
@@ -1700,7 +1710,7 @@ index e714813..bc7255a 100644
  }
  
  void EmitInterpretCall(std::vector<u8>& body, const PPCAnalyst::CodeOp& op, u32 downcount,
-@@ -4856,12 +5592,185 @@ void EmitInterpretCall(std::vector<u8>& body, const PPCAnalyst::CodeOp& op, u32
+@@ -4856,12 +5595,185 @@ void EmitInterpretCall(std::vector<u8>& body, const PPCAnalyst::CodeOp& op, u32
    EmitU32Leb(body, WASM_IMPORT_INTERPRET_INDEX);
    EmitImportedHaltCheck(body);
    InvalidateFpStateLocals();  // the helper may write MSR, HID2 or a GQR
@@ -1887,7 +1897,7 @@ index e714813..bc7255a 100644
    EmitRegCacheFlushDirty(body);  // §28cx C1
    EmitLocalGet(body, 0);
    EmitI32Const(body, current_pc);
-@@ -4872,6 +5781,8 @@ void EmitFastOsInterruptCall(std::vector<u8>& body, u32 current_pc,
+@@ -4872,6 +5784,8 @@ void EmitFastOsInterruptCall(std::vector<u8>& body, u32 current_pc,
    EmitU32Leb(body, WASM_IMPORT_FAST_OS_INTERRUPT_CALL_INDEX);
    EmitImportedHaltCheck(body);
    InvalidateFpStateLocals();  // the helper may write MSR, HID2 or a GQR
@@ -1896,7 +1906,7 @@ index e714813..bc7255a 100644
    EmitRegCacheReloadAll(body);  // interrupt handler may write arbitrary GPRs
  }
  
-@@ -4884,6 +5795,8 @@ void EmitFastMeleeInputStatusCall(std::vector<u8>& body, u32 current_pc)
+@@ -4884,6 +5798,8 @@ void EmitFastMeleeInputStatusCall(std::vector<u8>& body, u32 current_pc)
    EmitU32Leb(body, WASM_IMPORT_FAST_MELEE_INPUT_STATUS_CALL_INDEX);
    EmitImportedHaltCheck(body);
    InvalidateFpStateLocals();  // the helper may write MSR, HID2 or a GQR
@@ -1905,7 +1915,7 @@ index e714813..bc7255a 100644
    EmitRegCacheReloadAll(body);  // HLE call may write arbitrary GPRs
  }
  
-@@ -4899,6 +5812,8 @@ void EmitFastMeleeStatusCall(std::vector<u8>& body, u32 current_pc, u32 downcoun
+@@ -4899,6 +5815,8 @@ void EmitFastMeleeStatusCall(std::vector<u8>& body, u32 current_pc, u32 downcoun
    EmitU32Leb(body, WASM_IMPORT_FAST_MELEE_STATUS_CALL_INDEX);
    EmitImportedHaltCheck(body);
    InvalidateFpStateLocals();  // the helper may write MSR, HID2 or a GQR
@@ -1914,7 +1924,7 @@ index e714813..bc7255a 100644
    EmitRegCacheReloadAll(body);  // HLE call may write arbitrary GPRs
  }
  
-@@ -4914,10 +5829,14 @@ void EmitFastMeleeServicePollCall(std::vector<u8>& body, u32 current_pc, u32 dow
+@@ -4914,10 +5832,14 @@ void EmitFastMeleeServicePollCall(std::vector<u8>& body, u32 current_pc, u32 dow
    EmitU32Leb(body, WASM_IMPORT_FAST_MELEE_SERVICE_POLL_CALL_INDEX);
    EmitImportedHaltCheck(body);
    InvalidateFpStateLocals();  // the helper may write MSR, HID2 or a GQR
@@ -1930,7 +1940,7 @@ index e714813..bc7255a 100644
  {
    EmitRegCacheFlushDirty(body);  // §28cx C1
    EmitLocalGet(body, 0);
-@@ -4928,9 +5847,60 @@ void EmitFpCall(std::vector<u8>& body, const PPCAnalyst::CodeOp& op, u32 downcou
+@@ -4928,9 +5850,60 @@ void EmitFpCall(std::vector<u8>& body, const PPCAnalyst::CodeOp& op, u32 downcou
    body.push_back(0x10);
    EmitU32Leb(body, 11);
    EmitImportedHaltCheck(body);
@@ -1991,7 +2001,7 @@ index e714813..bc7255a 100644
  }
  
  void EmitLfsImportCall(std::vector<u8>& body, UGeckoInstruction inst, u32 current_pc, u32 downcount)
-@@ -4944,6 +5914,8 @@ void EmitLfsImportCall(std::vector<u8>& body, UGeckoInstruction inst, u32 curren
+@@ -4944,6 +5917,8 @@ void EmitLfsImportCall(std::vector<u8>& body, UGeckoInstruction inst, u32 curren
    body.push_back(0x10);
    EmitU32Leb(body, 6);
    EmitImportedHaltCheck(body);
@@ -2000,7 +2010,7 @@ index e714813..bc7255a 100644
  }
  
  void EmitStfsImportCall(std::vector<u8>& body, UGeckoInstruction inst, u32 current_pc,
-@@ -4958,6 +5930,7 @@ void EmitStfsImportCall(std::vector<u8>& body, UGeckoInstruction inst, u32 curre
+@@ -4958,6 +5933,7 @@ void EmitStfsImportCall(std::vector<u8>& body, UGeckoInstruction inst, u32 curre
    body.push_back(0x10);
    EmitU32Leb(body, 7);
    EmitImportedHaltCheck(body);
@@ -2008,7 +2018,7 @@ index e714813..bc7255a 100644
  }
  
  void EmitLfdImportCall(std::vector<u8>& body, UGeckoInstruction inst, u32 current_pc, u32 downcount)
-@@ -4971,6 +5944,8 @@ void EmitLfdImportCall(std::vector<u8>& body, UGeckoInstruction inst, u32 curren
+@@ -4971,6 +5947,8 @@ void EmitLfdImportCall(std::vector<u8>& body, UGeckoInstruction inst, u32 curren
    body.push_back(0x10);
    EmitU32Leb(body, 8);
    EmitImportedHaltCheck(body);
@@ -2017,7 +2027,7 @@ index e714813..bc7255a 100644
  }
  
  void EmitFctiwzImportCall(std::vector<u8>& body, const PPCAnalyst::CodeOp& op, u32 downcount)
-@@ -4984,6 +5959,9 @@ void EmitFctiwzImportCall(std::vector<u8>& body, const PPCAnalyst::CodeOp& op, u
+@@ -4984,6 +5962,9 @@ void EmitFctiwzImportCall(std::vector<u8>& body, const PPCAnalyst::CodeOp& op, u
    body.push_back(0x10);
    EmitU32Leb(body, 12);
    EmitImportedHaltCheck(body);
@@ -2027,7 +2037,7 @@ index e714813..bc7255a 100644
  }
  
  void EmitFctiwzFast(std::vector<u8>& body, const WasmStateLayout& layout,
-@@ -4996,9 +5974,7 @@ void EmitFctiwzFast(std::vector<u8>& body, const WasmStateLayout& layout,
+@@ -4996,9 +5977,7 @@ void EmitFctiwzFast(std::vector<u8>& body, const WasmStateLayout& layout,
      return;
    }
  
@@ -2038,7 +2048,7 @@ index e714813..bc7255a 100644
  
    EmitStateLoadF64(body, PsOffset(layout, inst.FB, 0));
    EmitLocalSet(body, 6);
-@@ -5024,30 +6000,24 @@ void EmitFctiwzFast(std::vector<u8>& body, const WasmStateLayout& layout,
+@@ -5024,30 +6003,24 @@ void EmitFctiwzFast(std::vector<u8>& body, const WasmStateLayout& layout,
  
    EmitStateStoreU32Prefix(body);
    EmitLocalGet(body, 2);
@@ -2075,7 +2085,7 @@ index e714813..bc7255a 100644
    EmitStateLoadF64(body, PsOffset(layout, inst.FB, 0));
    body.push_back(0xb6);
    body.push_back(0xbb);
-@@ -5061,9 +6031,7 @@ void EmitFrsp(std::vector<u8>& body, const WasmStateLayout& layout, const PPCAna
+@@ -5061,9 +6034,7 @@ void EmitFrsp(std::vector<u8>& body, const WasmStateLayout& layout, const PPCAna
    EmitLocalGet(body, 6);
    EmitStateStoreF64Suffix(body, PsOffset(layout, inst.FD, 1));
  
@@ -2086,7 +2096,7 @@ index e714813..bc7255a 100644
  }
  
  void EmitUnaryFpBitExact(std::vector<u8>& body, const WasmStateLayout& layout,
-@@ -5071,33 +6039,27 @@ void EmitUnaryFpBitExact(std::vector<u8>& body, const WasmStateLayout& layout,
+@@ -5071,33 +6042,27 @@ void EmitUnaryFpBitExact(std::vector<u8>& body, const WasmStateLayout& layout,
  {
    const UGeckoInstruction inst = op.inst;
  
@@ -2130,7 +2140,7 @@ index e714813..bc7255a 100644
  }
  
  void EmitFloatCompareResult(std::vector<u8>& body, const WasmStateLayout& layout,
-@@ -5117,33 +6079,31 @@ void EmitFloatCompareResult(std::vector<u8>& body, const WasmStateLayout& layout
+@@ -5117,33 +6082,31 @@ void EmitFloatCompareResult(std::vector<u8>& body, const WasmStateLayout& layout
  }
  
  void EmitFloatCompare(std::vector<u8>& body, const WasmStateLayout& layout,
@@ -2174,7 +2184,7 @@ index e714813..bc7255a 100644
    body.push_back(0x64);
    body.push_back(0x04);
    body.push_back(0x40);
-@@ -5154,12 +6114,10 @@ void EmitFloatCompare(std::vector<u8>& body, const WasmStateLayout& layout,
+@@ -5154,12 +6117,10 @@ void EmitFloatCompare(std::vector<u8>& body, const WasmStateLayout& layout,
    body.push_back(0x0b);
  
    body.push_back(0x05);
@@ -2189,7 +2199,7 @@ index e714813..bc7255a 100644
  }
  
  // Pushes (MSR.FP set && MSR.LE clear).
-@@ -5385,21 +6343,15 @@ void EmitGatherPipeFloatStoreCondition(std::vector<u8>& body, const WasmStateLay
+@@ -5385,21 +6346,15 @@ void EmitGatherPipeFloatStoreCondition(std::vector<u8>& body, const WasmStateLay
  void EmitDirectLfs(std::vector<u8>& body, const WasmStateLayout& layout, UGeckoInstruction inst,
                     bool l1_cache)
  {
@@ -2216,7 +2226,7 @@ index e714813..bc7255a 100644
  }
  
  void EmitDirectStfs(std::vector<u8>& body, const WasmStateLayout& layout, UGeckoInstruction inst,
-@@ -5426,52 +6378,110 @@ void EmitDirectStfsToGatherPipe(std::vector<u8>& body, const WasmStateLayout& la
+@@ -5426,52 +6381,110 @@ void EmitDirectStfsToGatherPipe(std::vector<u8>& body, const WasmStateLayout& la
    EmitFastCheckGatherPipeIfFull(body, layout);
  }
  
@@ -2353,7 +2363,7 @@ index e714813..bc7255a 100644
  }
  
  void EmitFloatLoadStoreSlow(std::vector<u8>& body, const WasmStateLayout& layout,
-@@ -5578,7 +6588,7 @@ void EmitStfdStore(std::vector<u8>& body, const WasmStateLayout& layout,
+@@ -5578,7 +6591,7 @@ void EmitStfdStore(std::vector<u8>& body, const WasmStateLayout& layout,
      EmitDirectStfdToL1(body, layout, inst);
  
      body.push_back(0x05);
@@ -2362,7 +2372,7 @@ index e714813..bc7255a 100644
      body.push_back(0x0b);
    };
    EmitFpRamPaths(body, layout, inst, false, sizeof(u64),
-@@ -5617,20 +6627,33 @@ void EmitMultipleWordMemory(std::vector<u8>& body, const WasmStateLayout& layout
+@@ -5617,20 +6630,33 @@ void EmitMultipleWordMemory(std::vector<u8>& body, const WasmStateLayout& layout
  
    body.push_back(0x04);
    body.push_back(0x40);
@@ -2398,7 +2408,7 @@ index e714813..bc7255a 100644
      }
    }
    body.push_back(0x05);
-@@ -5641,7 +6664,8 @@ void EmitMultipleWordMemory(std::vector<u8>& body, const WasmStateLayout& layout
+@@ -5641,7 +6667,8 @@ void EmitMultipleWordMemory(std::vector<u8>& body, const WasmStateLayout& layout
  void EmitDirectStfiwx(std::vector<u8>& body, const WasmStateLayout& layout, UGeckoInstruction inst,
                        bool l1_cache)
  {
@@ -2408,7 +2418,7 @@ index e714813..bc7255a 100644
    EmitLocalSet(body, 2);
    if (l1_cache)
      EmitStoreU32BigEndianToL1AddressOffset(body, layout, 0);
-@@ -5666,68 +6690,50 @@ void EmitStfiwx(std::vector<u8>& body, const WasmStateLayout& layout, const PPCA
+@@ -5666,68 +6693,50 @@ void EmitStfiwx(std::vector<u8>& body, const WasmStateLayout& layout, const PPCA
    EmitDirectStfiwx(body, layout, inst, true);
  
    body.push_back(0x05);
@@ -2501,7 +2511,7 @@ index e714813..bc7255a 100644
  }
  
  void EmitPairedSingleMulAddSub(std::vector<u8>& body, const WasmStateLayout& layout,
-@@ -5738,59 +6744,216 @@ void EmitPairedSingleMulAddSub(std::vector<u8>& body, const WasmStateLayout& lay
+@@ -5738,59 +6747,216 @@ void EmitPairedSingleMulAddSub(std::vector<u8>& body, const WasmStateLayout& lay
    const bool add = inst.SUBOP5 == 29 || inst.SUBOP5 == 31;
    const bool negate = inst.SUBOP5 == 30 || inst.SUBOP5 == 31;
  
@@ -2754,7 +2764,7 @@ index e714813..bc7255a 100644
  }
  
  bool IsPairedSingleMergeSubop(u32 subop10)
-@@ -5798,11 +6961,22 @@ bool IsPairedSingleMergeSubop(u32 subop10)
+@@ -5798,11 +6964,22 @@ bool IsPairedSingleMergeSubop(u32 subop10)
    return subop10 == 528 || subop10 == 560 || subop10 == 592 || subop10 == 624;
  }
  
@@ -2780,7 +2790,7 @@ index e714813..bc7255a 100644
  }
  
  bool IsSinglePrecisionArithmeticSubop(u32 subop5)
-@@ -5826,8 +7000,9 @@ void EmitSinglePrecisionArithmetic(std::vector<u8>& body, const WasmStateLayout&
+@@ -5826,8 +7003,9 @@ void EmitSinglePrecisionArithmetic(std::vector<u8>& body, const WasmStateLayout&
    const bool add_or_madd = inst.SUBOP5 == 21 || inst.SUBOP5 == 29 || inst.SUBOP5 == 31;
    const bool negative = inst.SUBOP5 == 30 || inst.SUBOP5 == 31;
  
@@ -2791,7 +2801,7 @@ index e714813..bc7255a 100644
    EmitStateLoadF64(body, PsOffset(layout, inst.FA, 0));
    if (divide)
    {
-@@ -5851,19 +7026,10 @@ void EmitSinglePrecisionArithmetic(std::vector<u8>& body, const WasmStateLayout&
+@@ -5851,19 +7029,10 @@ void EmitSinglePrecisionArithmetic(std::vector<u8>& body, const WasmStateLayout&
    body.push_back(0xbb);
    if (negative)
      body.push_back(0x9a);
@@ -2814,7 +2824,7 @@ index e714813..bc7255a 100644
  }
  
  void EmitDoublePrecisionArithmetic(std::vector<u8>& body, const WasmStateLayout& layout,
-@@ -5875,7 +7041,7 @@ void EmitDoublePrecisionArithmetic(std::vector<u8>& body, const WasmStateLayout&
+@@ -5875,7 +7044,7 @@ void EmitDoublePrecisionArithmetic(std::vector<u8>& body, const WasmStateLayout&
    const bool add_or_madd = inst.SUBOP5 == 21 || inst.SUBOP5 == 29 || inst.SUBOP5 == 31;
    const bool negative = inst.SUBOP5 == 30 || inst.SUBOP5 == 31;
  
@@ -2823,7 +2833,7 @@ index e714813..bc7255a 100644
  
    EmitStateLoadF64(body, PsOffset(layout, inst.FA, 0));
    if (divide)
-@@ -5906,9 +7072,7 @@ void EmitDoublePrecisionArithmetic(std::vector<u8>& body, const WasmStateLayout&
+@@ -5906,9 +7075,7 @@ void EmitDoublePrecisionArithmetic(std::vector<u8>& body, const WasmStateLayout&
    EmitLocalGet(body, 6);
    EmitStateStoreF64Suffix(body, PsOffset(layout, inst.FD, 0));
  
@@ -2834,7 +2844,7 @@ index e714813..bc7255a 100644
  }
  
  void EmitFrsqrte(std::vector<u8>& body, const WasmStateLayout& layout,
-@@ -5916,7 +7080,7 @@ void EmitFrsqrte(std::vector<u8>& body, const WasmStateLayout& layout,
+@@ -5916,7 +7083,7 @@ void EmitFrsqrte(std::vector<u8>& body, const WasmStateLayout& layout,
  {
    const UGeckoInstruction inst = op.inst;
  
@@ -2843,7 +2853,7 @@ index e714813..bc7255a 100644
  
    EmitF64ConstBits(body, std::bit_cast<u64>(1.0));
    EmitStateLoadF64(body, PsOffset(layout, inst.FB, 0));
-@@ -5928,9 +7092,39 @@ void EmitFrsqrte(std::vector<u8>& body, const WasmStateLayout& layout,
+@@ -5928,9 +7095,39 @@ void EmitFrsqrte(std::vector<u8>& body, const WasmStateLayout& layout,
    EmitLocalGet(body, 6);
    EmitStateStoreF64Suffix(body, PsOffset(layout, inst.FD, 0));
  
@@ -2886,7 +2896,7 @@ index e714813..bc7255a 100644
  }
  
  bool IsPairedQuantizedFloatMemoryCandidate(UGeckoInstruction inst)
-@@ -5994,7 +7188,7 @@ bool IsPpcWasmSpecializedFpuInstruction(UGeckoInstruction inst)
+@@ -5994,7 +7191,7 @@ bool IsPpcWasmSpecializedFpuInstruction(UGeckoInstruction inst)
  
    if (inst.OPCD == 63)
    {
@@ -2895,7 +2905,7 @@ index e714813..bc7255a 100644
        return true;
  
      if (inst.SUBOP10 == 15)  // fctiwzx
-@@ -6033,46 +7227,22 @@ bool IsPpcWasmSpecializedFpuInstruction(UGeckoInstruction inst)
+@@ -6033,46 +7230,22 @@ bool IsPpcWasmSpecializedFpuInstruction(UGeckoInstruction inst)
    case 55:  // stfdu
      return true;
    case 4:
@@ -2952,7 +2962,7 @@ index e714813..bc7255a 100644
  {
    EmitMsrFpEnabledBigEndian(body, layout);
  
-@@ -6130,52 +7300,6 @@ void EmitPsqTypeScaleFastPathCondition(std::vector<u8>& body, const WasmStateLay
+@@ -6130,52 +7303,6 @@ void EmitPsqTypeScaleFastPathCondition(std::vector<u8>& body, const WasmStateLay
    body.push_back(0x71);
  }
  
@@ -3005,7 +3015,7 @@ index e714813..bc7255a 100644
  void EmitStorePsqFloatToGatherPipeLane(std::vector<u8>& body, const WasmStateLayout& layout,
                                         u32 fs, u32 lane)
  {
-@@ -6212,8 +7336,8 @@ void EmitStorePsqU8Scale61Lane(std::vector<u8>& body, const WasmStateLayout& lay
+@@ -6212,8 +7339,8 @@ void EmitStorePsqU8Scale61Lane(std::vector<u8>& body, const WasmStateLayout& lay
    EmitStoreU8ToL1AddressOffset(body, layout, byte_offset);
  }
  
@@ -3016,7 +3026,7 @@ index e714813..bc7255a 100644
  {
    EmitLoadPsqS16Scale0Lane(body, layout, inst.RD, 0, 0);
    if (inst.W)
-@@ -6228,36 +7352,333 @@ void EmitLoadPsqS16Scale0(std::vector<u8>& body, const WasmStateLayout& layout,
+@@ -6228,36 +7355,396 @@ void EmitLoadPsqS16Scale0(std::vector<u8>& body, const WasmStateLayout& layout,
    }
  }
  
@@ -3040,15 +3050,6 @@ index e714813..bc7255a 100644
    {
 -    EmitLoadPsqFloatLane(body, layout, inst.RD, 0, 0);
 -    if (inst.W)
--    {
--      EmitStateStoreU32Prefix(body);
--      EmitF64ConstBits(body, UINT64_C(0x3ff0000000000000));
--      EmitStateStoreF64Suffix(body, PsOffset(layout, inst.RD, 1));
--    }
--    else
--    {
--      EmitLoadPsqFloatLane(body, layout, inst.RD, 1, sizeof(u32));
--    }
 +    EmitStorePsV128Prefix(body, inst.RD);
 +    emit_addr();
 +    EmitSimdOp(body, 0x5du);  // v128.load64_zero
@@ -3057,12 +3058,9 @@ index e714813..bc7255a 100644
 +    EmitSimdBswap32x2(body);
 +    EmitSimdOp(body, 0x5fu);  // f64x2.promote_low_f32x4
 +    EmitStorePsV128Suffix(body, layout, inst.RD);
-   }
-   else
-   {
--    EmitStorePsqFloatLane(body, layout, inst.RS, 0, 0);
--    if (!inst.W)
--      EmitStorePsqFloatLane(body, layout, inst.RS, 1, sizeof(u32));
++  }
++  else
++  {
 +    emit_addr();
 +    EmitLoadPsV128(body, layout, inst.RS);
 +    EmitSimdOp(body, 0x5eu);  // f32x4.demote_f64x2_zero
@@ -3130,17 +3128,21 @@ index e714813..bc7255a 100644
 +    body.push_back(0x00);     // align=0
 +    EmitU32Leb(body, 0);
 +    if (is_16bit)
-+    {
+     {
+-      EmitStateStoreU32Prefix(body);
+-      EmitF64ConstBits(body, UINT64_C(0x3ff0000000000000));
+-      EmitStateStoreF64Suffix(body, PsOffset(layout, inst.RD, 1));
 +      EmitLocalTee(body, WASM_SIMD_SCRATCH_LOCAL);
 +      EmitLocalGet(body, WASM_SIMD_SCRATCH_LOCAL);
 +      EmitSimdOp(body, 0x0du);  // i8x16.shuffle: bswap two BE u16/s16 lanes
 +      static constexpr u8 bswap16x2[16] = {1, 0, 3, 2, 1, 0, 3, 2, 1, 0, 3, 2, 1, 0, 3, 2};
 +      body.insert(body.end(), std::begin(bswap16x2), std::end(bswap16x2));
-+    }
-+    else
-+    {
+     }
+     else
+     {
+-      EmitLoadPsqFloatLane(body, layout, inst.RD, 1, sizeof(u32));
 +      EmitSimdOp(body, is_signed ? 0x87u : 0x89u);  // i16x8.extend_low_i8x16_s/u
-+    }
+     }
 +    EmitSimdOp(body, is_signed ? 0xa7u : 0xa9u);  // i32x4.extend_low_i16x8_s/u
 +    EmitSimdOp(body, is_signed ? 0xfau : 0xfbu);  // f32x4.convert_i32x4_s/u
 +  };
@@ -3365,20 +3367,19 @@ index e714813..bc7255a 100644
 +    body.push_back(0xbc);
 +    EmitLocalSet(body, 2);
 +    EmitStoreU32BigEndianToRamAddressOffset(body, layout, 0);
-   }
- 
-   if (update)
-@@ -6268,48 +7689,60 @@ void EmitPsqFloatRam(std::vector<u8>& body, const WasmStateLayout& layout,
-   }
- }
- 
--void EmitPsqSlow(std::vector<u8>& body, const WasmStateLayout& layout,
--                 const PPCAnalyst::CodeOp& op, u32 downcount, bool load, bool update)
++  }
++
++  if (update)
++  {
++    EmitStateStoreU32Prefix(body);
++    EmitLocalGet(body, 1);
++    EmitStateStoreU32Suffix(body, GprOffset(layout, inst.RA));
++  }
++}
++
 +void EmitPsqFloatL1FastPathCondition(std::vector<u8>& body, const WasmStateLayout& layout,
 +                                     UGeckoInstruction inst, bool store)
- {
--  const UGeckoInstruction inst = op.inst;
--  if (!load)
++{
 +  EmitMsrFpEnabledBigEndian(body, layout);
 +
 +  EmitStateLoadU32(body, SprOffset(layout, SPR_HID2));
@@ -3390,33 +3391,15 @@ index e714813..bc7255a 100644
 +
 +  EmitStateLoadU32(body, SprOffset(layout, SPR_GQR0 + PsqGqrIndex(inst)));
 +  if (!store)
-   {
--    EmitPsqGatherPipeFloatStoreCondition(body, layout, inst);
--    body.push_back(0x04);
--    body.push_back(0x40);
--
--    EmitStorePsqFloatToGatherPipeLane(body, layout, inst.RS, 0);
--    if (!inst.W)
--      EmitStorePsqFloatToGatherPipeLane(body, layout, inst.RS, 1);
--
--    if (update)
--    {
--      EmitStateStoreU32Prefix(body);
--      EmitLocalGet(body, 1);
--      EmitStateStoreU32Suffix(body, GprOffset(layout, inst.RA));
--    }
--    EmitFastCheckGatherPipeIfFull(body, layout);
--
--    body.push_back(0x05);
++  {
 +    EmitI32Const(body, 16);
 +    body.push_back(0x76);
-   }
++  }
 +  EmitI32Const(body, 7);
 +  body.push_back(0x71);
 +  body.push_back(0x45);
 +  body.push_back(0x71);
- 
--  if (load)
++
 +  EmitIsL1CacheAddressForSize(body, layout, PsqIsUnpaired(inst) ? sizeof(u32) : sizeof(u64));
 +  body.push_back(0x71);
 +}
@@ -3426,9 +3409,7 @@ index e714813..bc7255a 100644
 +{
 +  const bool unpaired = PsqIsUnpaired(inst);
 +  if (!unpaired)
-   {
--    EmitPsqTypeScaleFastPathCondition(body, layout, inst, false, QUANTIZE_S16, 0, sizeof(u16),
--                                      false);
++  {
 +    EmitSimdPsqFloatPaired(body, layout, inst, load, [&] { EmitL1Address(body, layout); });
 +  }
 +  else if (load)
@@ -3444,41 +3425,31 @@ index e714813..bc7255a 100644
    }
    else
    {
--    EmitPsqTypeScaleFastPathCondition(body, layout, inst, true, QUANTIZE_U8, 61, sizeof(u8),
--                                      true);
+-    EmitStorePsqFloatLane(body, layout, inst.RS, 0, 0);
+-    if (!inst.W)
+-      EmitStorePsqFloatLane(body, layout, inst.RS, 1, sizeof(u32));
 +    EmitStateLoadF64(body, PsOffset(layout, inst.RS, 0));
 +    body.push_back(0xb6);
 +    body.push_back(0xbc);
 +    EmitLocalSet(body, 2);
 +    EmitStoreU32BigEndianToL1AddressOffset(body, layout, 0);
    }
--  body.push_back(0x04);
--  body.push_back(0x40);
--
--  if (load)
--    EmitLoadPsqS16Scale0(body, layout, inst);
--  else
--    EmitStorePsqU8Scale61(body, layout, inst);
  
    if (update)
-   {
-@@ -6317,12 +7750,359 @@ void EmitPsqSlow(std::vector<u8>& body, const WasmStateLayout& layout,
-     EmitLocalGet(body, 1);
-     EmitStateStoreU32Suffix(body, GprOffset(layout, inst.RA));
+@@ -6268,61 +7755,357 @@ void EmitPsqFloatRam(std::vector<u8>& body, const WasmStateLayout& layout,
    }
-+}
+ }
  
--  body.push_back(0x05);
--  EmitFpCall(body, op, downcount);
--  body.push_back(0x0b);
--  if (!load)
+-void EmitPsqSlow(std::vector<u8>& body, const WasmStateLayout& layout,
+-                 const PPCAnalyst::CodeOp& op, u32 downcount, bool load, bool update)
 +void EmitPsqGenericQuantized(std::vector<u8>& body, const WasmStateLayout& layout,
 +                             const PPCAnalyst::CodeOp& op, u32 downcount, bool load, bool update,
 +                             bool try_l1_float_fallback = false,
 +                             bool try_gather_pipe_float_fallback = false,
 +                             bool try_ram_float_fallback = false)
-+{
-+  const UGeckoInstruction inst = op.inst;
+ {
+   const UGeckoInstruction inst = op.inst;
+-  if (!load)
 +  const bool unpaired = PsqIsUnpaired(inst);
 +  const u32 float_bytes = unpaired ? sizeof(u32) : sizeof(u64);
 +  const u32 gqr_offset = SprOffset(layout, SPR_GQR0 + PsqGqrIndex(inst));
@@ -3756,20 +3727,31 @@ index e714813..bc7255a 100644
 +  }
 +
 +  if (!load && try_gather_pipe_float_fallback)
-+  {
-+    EmitPsqGatherPipeFloatStoreCondition(body, layout, inst);
+   {
+     EmitPsqGatherPipeFloatStoreCondition(body, layout, inst);
+-    body.push_back(0x04);
 +    body.push_back(0x04);  // depth 1
-+    body.push_back(0x40);
-+    EmitStorePsqFloatToGatherPipeLane(body, layout, inst.RS, 0);
+     body.push_back(0x40);
+-
+     EmitStorePsqFloatToGatherPipeLane(body, layout, inst.RS, 0);
+-    if (!inst.W)
 +    if (!unpaired)
-+      EmitStorePsqFloatToGatherPipeLane(body, layout, inst.RS, 1);
+       EmitStorePsqFloatToGatherPipeLane(body, layout, inst.RS, 1);
+-
+-    if (update)
+-    {
+-      EmitStateStoreU32Prefix(body);
+-      EmitLocalGet(body, 1);
+-      EmitStateStoreU32Suffix(body, GprOffset(layout, inst.RA));
+-    }
 +    emit_update_ra();
-+    EmitFastCheckGatherPipeIfFull(body, layout);
+     EmitFastCheckGatherPipeIfFull(body, layout);
 +    body.push_back(0x0c);  // br $psq_done (depth 1)
 +    EmitU32Leb(body, 1);
-     body.push_back(0x0b);
++    body.push_back(0x0b);
 +  }
-+
+ 
+-    body.push_back(0x05);
 +  if (try_l1_float_fallback && layout.l1_base != 0 && layout.l1_size >= float_bytes)
 +  {
 +    EmitPsqFloatL1FastPathCondition(body, layout, inst, !load);
@@ -3779,8 +3761,9 @@ index e714813..bc7255a 100644
 +    body.push_back(0x0c);  // br $psq_done (depth 1)
 +    EmitU32Leb(body, 1);
 +    body.push_back(0x0b);
-+  }
-+
+   }
+ 
+-  if (load)
 +  // Single shared cold fallback (MSR.FP=0, LE=1, HID2=0, reserved type, MMIO, or edge OOB).
 +  EmitFpCallScoped(body, op, downcount, target_fpr);
 +  body.push_back(0x0b);  // end block $psq_done
@@ -3801,32 +3784,52 @@ index e714813..bc7255a 100644
 +  const bool load = inst.SUBOP6 == 6 || inst.SUBOP6 == 38;
 +  const bool update = inst.SUBOP6 == 38 || inst.SUBOP6 == 39;
 +  if (update)
-+  {
+   {
+-    EmitPsqTypeScaleFastPathCondition(body, layout, inst, false, QUANTIZE_S16, 0, sizeof(u16),
+-                                      false);
 +    EmitStateLoadU32(body, GprOffset(layout, inst.RA));
 +    EmitStateLoadU32(body, GprOffset(layout, inst.RB));
 +    body.push_back(0x6a);
 +    EmitLocalSet(body, 1);
-+  }
-+  else
-+  {
+   }
+   else
+   {
+-    EmitPsqTypeScaleFastPathCondition(body, layout, inst, true, QUANTIZE_U8, 61, sizeof(u8),
+-                                      true);
 +    EmitSetEffectiveAddressXLocal(body, layout, inst);
-+  }
+   }
 +  if (PsqGqrIndex(inst) != 0)
 +  {
 +    EmitPsqGenericQuantized(body, layout, op, downcount, load, update, true, !load, true);
 +    return;
 +  }
 +  EmitPsqFloatFastPathCondition(body, layout, inst, !load);
-+  body.push_back(0x04);
-+  body.push_back(0x40);
+   body.push_back(0x04);
+   body.push_back(0x40);
+-
+-  if (load)
+-    EmitLoadPsqS16Scale0(body, layout, inst);
+-  else
+-    EmitStorePsqU8Scale61(body, layout, inst);
+-
+-  if (update)
+-  {
+-    EmitStateStoreU32Prefix(body);
+-    EmitLocalGet(body, 1);
+-    EmitStateStoreU32Suffix(body, GprOffset(layout, inst.RA));
+-  }
+-
 +  EmitPsqFloatRam(body, layout, inst, load, update);
-+  body.push_back(0x05);
+   body.push_back(0x05);
+-  EmitFpCall(body, op, downcount);
 +  EmitPsqSlow(body, layout, op, downcount, load, update);
-+  body.push_back(0x0b);
+   body.push_back(0x0b);
+-  if (!load)
+-    body.push_back(0x0b);
  }
  
  void EmitPairedQuantizedFloatMemory(std::vector<u8>& body, const WasmStateLayout& layout,
-@@ -6331,15 +8111,110 @@ void EmitPairedQuantizedFloatMemory(std::vector<u8>& body, const WasmStateLayout
+@@ -6331,15 +8114,110 @@ void EmitPairedQuantizedFloatMemory(std::vector<u8>& body, const WasmStateLayout
    const UGeckoInstruction inst = op.inst;
    const bool load = inst.OPCD == 56 || inst.OPCD == 57;
    const bool update = inst.OPCD == 57 || inst.OPCD == 61;
@@ -3943,7 +3946,7 @@ index e714813..bc7255a 100644
  void EmitDcbz(std::vector<u8>& body, const WasmStateLayout& layout, const PPCAnalyst::CodeOp& op,
                u32 downcount)
  {
-@@ -6357,17 +8232,68 @@ void EmitDcbz(std::vector<u8>& body, const WasmStateLayout& layout, const PPCAna
+@@ -6357,17 +8235,68 @@ void EmitDcbz(std::vector<u8>& body, const WasmStateLayout& layout, const PPCAna
    EmitStateLoadU8(body, layout.dcache_enabled_offset);
    body.push_back(0x45);
    body.push_back(0x71);
@@ -4017,7 +4020,7 @@ index e714813..bc7255a 100644
    EmitSystemCall(body, op, downcount);
    body.push_back(0x0b);
  }
-@@ -6451,7 +8377,14 @@ bool EmitWasmSupportedIntegerInstruction(std::vector<u8>& body, const WasmStateL
+@@ -6451,7 +8380,14 @@ bool EmitWasmSupportedIntegerInstruction(std::vector<u8>& body, const WasmStateL
                                           const PPCAnalyst::CodeOp& op, u32 downcount)
  {
    const UGeckoInstruction inst = op.inst;
@@ -4033,7 +4036,7 @@ index e714813..bc7255a 100644
  
  #ifdef DOLPHIN_WEB_DISABLE_FASTFP
    if ((op.opinfo->flags & FL_USE_FPU) != 0)
-@@ -6688,8 +8621,8 @@ bool EmitWasmSupportedIntegerInstruction(std::vector<u8>& body, const WasmStateL
+@@ -6688,8 +8624,8 @@ bool EmitWasmSupportedIntegerInstruction(std::vector<u8>& body, const WasmStateL
  
  #ifdef DOLPHIN_WEB_DISABLE_FASTOTHER_31LOG
    if (inst.OPCD == 31 && (inst.SUBOP10 == 28 || inst.SUBOP10 == 444 || inst.SUBOP10 == 316 ||
@@ -4044,7 +4047,7 @@ index e714813..bc7255a 100644
      return false;
  #endif
  
-@@ -6708,6 +8641,21 @@ bool EmitWasmSupportedIntegerInstruction(std::vector<u8>& body, const WasmStateL
+@@ -6708,6 +8644,21 @@ bool EmitWasmSupportedIntegerInstruction(std::vector<u8>& body, const WasmStateL
        EmitPairedSingleMerge(body, layout, op, downcount);
        return true;
      }
@@ -4066,7 +4069,7 @@ index e714813..bc7255a 100644
      if ((inst.SUBOP5 == 12 || inst.SUBOP5 == 13 || inst.SUBOP5 == 14 ||
           inst.SUBOP5 == 15) &&
          !inst.Rc)
-@@ -6715,11 +8663,26 @@ bool EmitWasmSupportedIntegerInstruction(std::vector<u8>& body, const WasmStateL
+@@ -6715,11 +8666,26 @@ bool EmitWasmSupportedIntegerInstruction(std::vector<u8>& body, const WasmStateL
        EmitPairedSingleScalarMulAdd(body, layout, op, downcount);
        return true;
      }
@@ -4093,7 +4096,7 @@ index e714813..bc7255a 100644
      if ((inst.SUBOP5 == 25 || inst.SUBOP5 == 28 || inst.SUBOP5 == 29 || inst.SUBOP5 == 30 ||
           inst.SUBOP5 == 31) &&
          !inst.Rc)
-@@ -6727,6 +8690,11 @@ bool EmitWasmSupportedIntegerInstruction(std::vector<u8>& body, const WasmStateL
+@@ -6727,6 +8693,11 @@ bool EmitWasmSupportedIntegerInstruction(std::vector<u8>& body, const WasmStateL
        EmitPairedSingleMulAddSub(body, layout, op, downcount);
        return true;
      }
@@ -4105,7 +4108,7 @@ index e714813..bc7255a 100644
      return false;
  
    case 48:  // lfs
-@@ -6766,6 +8734,11 @@ bool EmitWasmSupportedIntegerInstruction(std::vector<u8>& body, const WasmStateL
+@@ -6766,6 +8737,11 @@ bool EmitWasmSupportedIntegerInstruction(std::vector<u8>& body, const WasmStateL
        EmitSinglePrecisionArithmetic(body, layout, op, downcount);
        return true;
      }
@@ -4117,7 +4120,7 @@ index e714813..bc7255a 100644
      return false;
  
    case 10:  // cmpli
-@@ -6810,9 +8783,15 @@ bool EmitWasmSupportedIntegerInstruction(std::vector<u8>& body, const WasmStateL
+@@ -6810,9 +8786,15 @@ bool EmitWasmSupportedIntegerInstruction(std::vector<u8>& body, const WasmStateL
      }
      if (inst.SUBOP10 == 150)
        return true;
@@ -4134,7 +4137,7 @@ index e714813..bc7255a 100644
      case 33:
      case 129:
      case 193:
-@@ -6848,10 +8827,12 @@ bool EmitWasmSupportedIntegerInstruction(std::vector<u8>& body, const WasmStateL
+@@ -6848,10 +8830,12 @@ bool EmitWasmSupportedIntegerInstruction(std::vector<u8>& body, const WasmStateL
      // (saves 2 state-struct memory loads per subfic). Safe because RA isn't
      // mutated between the loads — the existing code orders the RD store
      // AFTER all RA reads.
@@ -4148,7 +4151,7 @@ index e714813..bc7255a 100644
        EmitStateLoadU32(body, GprOffset(layout, inst.RA));
        EmitLocalSet(body, 7);  // local 7 = RA value (single load, 3 uses)
        ++s_wasm_regalloc_dead_store_skip_count;  // counts subfic-CSE events
-@@ -7191,7 +9172,7 @@ bool EmitWasmSupportedIntegerInstruction(std::vector<u8>& body, const WasmStateL
+@@ -7191,7 +9175,7 @@ bool EmitWasmSupportedIntegerInstruction(std::vector<u8>& body, const WasmStateL
      }
      if (inst.SUBOP10 == 371)
      {
@@ -4157,7 +4160,7 @@ index e714813..bc7255a 100644
        return true;
      }
      if (inst.SUBOP10 == 1014)
-@@ -7303,6 +9284,46 @@ bool EmitWasmSupportedIntegerInstruction(std::vector<u8>& body, const WasmStateL
+@@ -7303,6 +9287,46 @@ bool EmitWasmSupportedIntegerInstruction(std::vector<u8>& body, const WasmStateL
        EmitStateStoreU32Suffix(body, GprOffset(layout, inst.RA));
        return true;
      }
@@ -4204,7 +4207,7 @@ index e714813..bc7255a 100644
      if (inst.SUBOP10 == 23)
      {
        EmitSetEffectiveAddressXLocal(body, layout, inst);
-@@ -7421,21 +9442,33 @@ bool EmitWasmSupportedIntegerInstruction(std::vector<u8>& body, const WasmStateL
+@@ -7421,21 +9445,33 @@ bool EmitWasmSupportedIntegerInstruction(std::vector<u8>& body, const WasmStateL
      }
      if (inst.SUBOP10 == 10 && !inst.OE)
      {
@@ -4249,7 +4252,7 @@ index e714813..bc7255a 100644
  
        EmitStateStoreU32Prefix(body);
        EmitLocalGet(body, 3);
-@@ -7447,45 +9480,162 @@ bool EmitWasmSupportedIntegerInstruction(std::vector<u8>& body, const WasmStateL
+@@ -7447,45 +9483,162 @@ bool EmitWasmSupportedIntegerInstruction(std::vector<u8>& body, const WasmStateL
      }
      if (inst.SUBOP10 == 138 && !inst.OE)
      {
@@ -4306,11 +4309,11 @@ index e714813..bc7255a 100644
 +      EmitStateLoadU8(body, layout.xer_so_ov_offset);
 +      EmitI32Const(body, 2);
 +      body.push_back(0x74);  // i32.shl
-+      EmitStateLoadU8(body, layout.xer_ca_offset);
+       EmitStateLoadU8(body, layout.xer_ca_offset);
 +      EmitI32Const(body, 1);
 +      body.push_back(0x74);  // i32.shl
 +      body.push_back(0x72);  // i32.or
-+      EmitLocalSet(body, 2);
+       EmitLocalSet(body, 2);
 +      EmitStoreCrFieldFromPpcLocal(body, layout, inst.CRFD, 2);
 +
 +      EmitStateStoreU32Prefix(body);
@@ -4324,12 +4327,11 @@ index e714813..bc7255a 100644
 +    }
 +    if (inst.SUBOP10 == 234 && !inst.OE)  // addmex
 +    {
-+      EmitStateLoadU32(body, GprOffset(layout, inst.RA));
-+      EmitLocalSet(body, 1);
-       EmitStateLoadU8(body, layout.xer_ca_offset);
-       EmitLocalSet(body, 2);
--      EmitStateLoadU32(body, GprOffset(layout, inst.RA));
+       EmitStateLoadU32(body, GprOffset(layout, inst.RA));
 -      EmitStateLoadU32(body, GprOffset(layout, inst.RB));
++      EmitLocalSet(body, 1);
++      EmitStateLoadU8(body, layout.xer_ca_offset);
++      EmitLocalSet(body, 2);
 +
 +      // result = a + 0xFFFFFFFF + carry
 +      EmitLocalGet(body, 1);
@@ -4349,52 +4351,46 @@ index e714813..bc7255a 100644
 +      // CA = (a | carry) != 0 (exact 33-bit carry out of a + 0xFFFFFFFF + carry)
        EmitStateStoreU32Prefix(body);
 -      EmitStateLoadU32(body, GprOffset(layout, inst.RB));
--      EmitStateLoadU32(body, GprOffset(layout, inst.RA));
--      EmitI32Const(body, 0xffffffff);
--      body.push_back(0x73);
--      body.push_back(0x4b);
 +      EmitLocalGet(body, 1);
-       EmitLocalGet(body, 2);
--      EmitLocalGet(body, 3);
--      EmitLocalGet(body, 2);
--      body.push_back(0x6b);
--      EmitI32Const(body, 0xffffffff);
--      body.push_back(0x46);
--      body.push_back(0x71);
-       body.push_back(0x72);
++      EmitLocalGet(body, 2);
++      body.push_back(0x72);
 +      EmitI32Const(body, 0);
 +      body.push_back(0x47);
-       EmitStateStoreU8Suffix(body, layout.xer_ca_offset);
- 
--      // NOW write the result. Safe even if RD aliases RA or RB because the CA
--      // computation has already consumed the original values.
-       EmitStateStoreU32Prefix(body);
-       EmitLocalGet(body, 3);
-       EmitStateStoreU32Suffix(body, GprOffset(layout, inst.RD));
++      EmitStateStoreU8Suffix(body, layout.xer_ca_offset);
++
++      EmitStateStoreU32Prefix(body);
++      EmitLocalGet(body, 3);
++      EmitStateStoreU32Suffix(body, GprOffset(layout, inst.RD));
 +      if (inst.Rc)
 +        EmitUpdateCr0FromLocal(body, layout, 3);
 +      return true;
 +    }
 +    if (inst.SUBOP10 == 200 && !inst.OE)  // subfzex
 +    {
-+      EmitStateLoadU32(body, GprOffset(layout, inst.RA));
-+      EmitI32Const(body, 0xffffffff);
+       EmitStateLoadU32(body, GprOffset(layout, inst.RA));
+       EmitI32Const(body, 0xffffffff);
+-      body.push_back(0x73);
+-      body.push_back(0x4b);
 +      body.push_back(0x73);  // ~a
 +      EmitLocalSet(body, 1);
 +      EmitStateLoadU8(body, layout.xer_ca_offset);
 +      EmitLocalSet(body, 2);
- 
++
 +      EmitLocalGet(body, 1);
-+      EmitLocalGet(body, 2);
+       EmitLocalGet(body, 2);
+-      EmitLocalGet(body, 3);
 +      body.push_back(0x6a);
 +      EmitLocalSet(body, 3);
 +
 +      // CA = (carry != 0 && result == 0)
 +      EmitStateStoreU32Prefix(body);
-+      EmitLocalGet(body, 2);
+       EmitLocalGet(body, 2);
+-      body.push_back(0x6b);
+-      EmitI32Const(body, 0xffffffff);
+-      body.push_back(0x46);
 +      EmitLocalGet(body, 3);
 +      body.push_back(0x45);
-+      body.push_back(0x71);
+       body.push_back(0x71);
 +      EmitStateStoreU8Suffix(body, layout.xer_ca_offset);
 +
 +      EmitStateStoreU32Prefix(body);
@@ -4424,18 +4420,21 @@ index e714813..bc7255a 100644
 +      EmitStateStoreU32Prefix(body);
 +      EmitLocalGet(body, 1);
 +      EmitLocalGet(body, 2);
-+      body.push_back(0x72);
+       body.push_back(0x72);
 +      EmitI32Const(body, 0);
 +      body.push_back(0x47);
-+      EmitStateStoreU8Suffix(body, layout.xer_ca_offset);
-+
-+      EmitStateStoreU32Prefix(body);
-+      EmitLocalGet(body, 3);
-+      EmitStateStoreU32Suffix(body, GprOffset(layout, inst.RD));
+       EmitStateStoreU8Suffix(body, layout.xer_ca_offset);
+ 
+-      // NOW write the result. Safe even if RD aliases RA or RB because the CA
+-      // computation has already consumed the original values.
+       EmitStateStoreU32Prefix(body);
+       EmitLocalGet(body, 3);
+       EmitStateStoreU32Suffix(body, GprOffset(layout, inst.RD));
+-
        if (inst.Rc)
          EmitUpdateCr0FromLocal(body, layout, 3);
        return true;
-@@ -7514,21 +9664,37 @@ bool EmitWasmSupportedIntegerInstruction(std::vector<u8>& body, const WasmStateL
+@@ -7514,21 +9667,37 @@ bool EmitWasmSupportedIntegerInstruction(std::vector<u8>& body, const WasmStateL
      }
      if (inst.SUBOP10 == 8 && !inst.OE)
      {
@@ -4485,7 +4484,7 @@ index e714813..bc7255a 100644
  
        EmitStateStoreU32Prefix(body);
        EmitLocalGet(body, 3);
-@@ -7540,33 +9706,45 @@ bool EmitWasmSupportedIntegerInstruction(std::vector<u8>& body, const WasmStateL
+@@ -7540,33 +9709,45 @@ bool EmitWasmSupportedIntegerInstruction(std::vector<u8>& body, const WasmStateL
      }
      if (inst.SUBOP10 == 136 && !inst.OE)
      {
@@ -4553,7 +4552,7 @@ index e714813..bc7255a 100644
  
        EmitStateStoreU32Prefix(body);
        EmitLocalGet(body, 3);
-@@ -7873,7 +10051,9 @@ bool EmitWasmSupportedIntegerInstruction(std::vector<u8>& body, const WasmStateL
+@@ -7873,7 +10054,9 @@ bool EmitWasmSupportedIntegerInstruction(std::vector<u8>& body, const WasmStateL
      case 28:
      case 60:
      case 124:
@@ -4563,7 +4562,7 @@ index e714813..bc7255a 100644
      case 444:
      case 476:
        break;
-@@ -7898,9 +10078,19 @@ bool EmitWasmSupportedIntegerInstruction(std::vector<u8>& body, const WasmStateL
+@@ -7898,9 +10081,19 @@ bool EmitWasmSupportedIntegerInstruction(std::vector<u8>& body, const WasmStateL
        body.push_back(0x73);
        body.push_back(0x71);
        break;
@@ -4583,7 +4582,7 @@ index e714813..bc7255a 100644
      case 444:  // orx
        body.push_back(0x72);
        break;
-@@ -7926,6 +10116,11 @@ bool EmitWasmSupportedIntegerInstruction(std::vector<u8>& body, const WasmStateL
+@@ -7926,6 +10119,11 @@ bool EmitWasmSupportedIntegerInstruction(std::vector<u8>& body, const WasmStateL
        EmitDoublePrecisionArithmetic(body, layout, op, downcount);
        return true;
      }
@@ -4595,7 +4594,7 @@ index e714813..bc7255a 100644
      if ((inst.SUBOP10 == 0 || inst.SUBOP10 == 32) && !inst.Rc)
      {
        EmitFloatCompare(body, layout, op, downcount);
-@@ -7953,13 +10148,11 @@ bool EmitWasmSupportedIntegerInstruction(std::vector<u8>& body, const WasmStateL
+@@ -7953,13 +10151,11 @@ bool EmitWasmSupportedIntegerInstruction(std::vector<u8>& body, const WasmStateL
      }
      if (inst.SUBOP10 == 72 && !inst.Rc)
      {
@@ -4611,7 +4610,7 @@ index e714813..bc7255a 100644
        return true;
      }
      return false;
-@@ -8095,28 +10288,43 @@ bool IsPpcWasmDirectInstructionCandidate(const PPCAnalyst::CodeOp& op)
+@@ -8095,28 +10291,43 @@ bool IsPpcWasmDirectInstructionCandidate(const PPCAnalyst::CodeOp& op)
      case 247:  // stbux
      case 278:  // dcbt
      case 279:  // lhzx
@@ -4655,7 +4654,7 @@ index e714813..bc7255a 100644
      case 235:  // mullwx
      case 266:  // addx
      case 459:  // divwux
-@@ -8124,6 +10332,7 @@ bool IsPpcWasmDirectInstructionCandidate(const PPCAnalyst::CodeOp& op)
+@@ -8124,6 +10335,7 @@ bool IsPpcWasmDirectInstructionCandidate(const PPCAnalyst::CodeOp& op)
        return !inst.OE;
      case 19:   // mfcr
      case 144:  // mtcrf
@@ -4663,7 +4662,7 @@ index e714813..bc7255a 100644
        return true;
      case 339:  // mfspr
      {
-@@ -8403,35 +10612,43 @@ bool ExtractWasmBlockInstructions(std::span<const u8> bytes, std::vector<u8>* ou
+@@ -8403,35 +10615,43 @@ bool ExtractWasmBlockInstructions(std::span<const u8> bytes, std::vector<u8>* ou
        prefix = 11;
      else if (body[0] == 0x06)
        prefix = 13;
@@ -4715,7 +4714,7 @@ index e714813..bc7255a 100644
  }
  
  // Lift selected i32.const instructions into loads from an immutable literal row.
-@@ -8439,6 +10656,7 @@ std::vector<u8> BuildWasmCachedInterpreterBlock(std::span<const PPCAnalyst::Code
+@@ -8439,6 +10659,7 @@ std::vector<u8> BuildWasmCachedInterpreterBlock(std::span<const PPCAnalyst::Code
  struct WasmBodyTemplate
  {
    static constexpr u8 LOCAL = WASM_FP_STATE_LOCAL_BASE + WASM_FP_STATE_SLOTS;
@@ -4723,7 +4722,7 @@ index e714813..bc7255a 100644
    static_assert(LOCAL < 128);
    std::array<u32, 16> words{};
    std::vector<u8> code;
-@@ -8469,6 +10687,7 @@ struct WasmBodyTemplate
+@@ -8469,6 +10690,7 @@ struct WasmBodyTemplate
      return true;
    }
  };
@@ -4731,7 +4730,7 @@ index e714813..bc7255a 100644
  
  // Walk a complete function for branch hints, or a stripped, previously validated
  // block for templating. Unknown instructions disable the respective optimization.
-@@ -8528,7 +10747,8 @@ bool ScanWasmBody(const std::vector<u8>& body, std::vector<u32>* hints,
+@@ -8528,7 +10750,8 @@ bool ScanWasmBody(const std::vector<u8>& body, std::vector<u32>* hints,
        if (pos >= body.size())
          return false;
        const u8 type = body[pos];
@@ -4741,7 +4740,7 @@ index e714813..bc7255a 100644
          ++pos;
        else if (!read_leb())
          return false;
-@@ -8560,6 +10780,11 @@ bool ScanWasmBody(const std::vector<u8>& body, std::vector<u32>* hints,
+@@ -8560,6 +10783,11 @@ bool ScanWasmBody(const std::vector<u8>& body, std::vector<u32>* hints,
            (frame.in_else ? frame.else_calls : frame.then_calls) = true;
        }
        break;
@@ -4753,7 +4752,7 @@ index e714813..bc7255a 100644
      case 0x0c:
      case 0x0d:
      case 0x20:
-@@ -8570,7 +10795,8 @@ bool ScanWasmBody(const std::vector<u8>& body, std::vector<u32>* hints,
+@@ -8570,7 +10798,8 @@ bool ScanWasmBody(const std::vector<u8>& body, std::vector<u32>* hints,
      {
        u32 index = 0;
        if (!read_leb(&index) || (shape && op >= 0x20 && op <= 0x22 &&
@@ -4763,7 +4762,7 @@ index e714813..bc7255a 100644
          return false;
        break;
      }
-@@ -8611,6 +10837,52 @@ bool ScanWasmBody(const std::vector<u8>& body, std::vector<u32>* hints,
+@@ -8611,6 +10840,52 @@ bool ScanWasmBody(const std::vector<u8>& body, std::vector<u32>* hints,
          return false;
        break;
      }
@@ -4816,7 +4815,7 @@ index e714813..bc7255a 100644
      default:
        if (op >= 0x28 && op <= 0x3e)
        {
-@@ -8635,7 +10907,8 @@ bool ScanWasmBody(const std::vector<u8>& body, std::vector<u32>* hints,
+@@ -8635,7 +10910,8 @@ bool ScanWasmBody(const std::vector<u8>& body, std::vector<u32>* hints,
    return true;
  }
  
@@ -4826,7 +4825,7 @@ index e714813..bc7255a 100644
  {
    std::vector<u8> bytes = {0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00};
  
-@@ -8648,7 +10921,7 @@ std::vector<u8> WrapWasmFunctions(std::span<const std::vector<u8>> bodies)
+@@ -8648,7 +10924,7 @@ std::vector<u8> WrapWasmFunctions(std::span<const std::vector<u8>> bodies)
    EmitSection(bytes, 1, types);
  
    std::vector<u8> imports;
@@ -4835,7 +4834,7 @@ index e714813..bc7255a 100644
    EmitEnvFunctionImport(imports, "read_u32", 1);
    EmitEnvFunctionImport(imports, "write_u32", 2);
    EmitEnvFunctionImport(imports, "read_u8", 1);
-@@ -8683,6 +10956,15 @@ std::vector<u8> WrapWasmFunctions(std::span<const std::vector<u8>> bodies)
+@@ -8683,6 +10959,15 @@ std::vector<u8> WrapWasmFunctions(std::span<const std::vector<u8>> bodies)
  #endif
    EmitU32Leb(imports, DOLPHIN_WASM_MEMORY_PAGES);
    EmitU32Leb(imports, DOLPHIN_WASM_MEMORY_PAGES);
@@ -4851,7 +4850,7 @@ index e714813..bc7255a 100644
    EmitSection(bytes, 2, imports);
  
    const auto count = static_cast<u32>(bodies.size());
-@@ -8767,16 +11049,1596 @@ std::vector<u8> WrapWasmFunctions(std::span<const std::vector<u8>> bodies)
+@@ -8767,16 +11052,1596 @@ std::vector<u8> WrapWasmFunctions(std::span<const std::vector<u8>> bodies)
    return bytes;
  }
  
@@ -6451,7 +6450,7 @@ index e714813..bc7255a 100644
  
    // §28by — `0x01, 0x7f` group adds a 4th i32 local at index 7 (regalloc
    // scratch). §28cx C1 — appended `0x20, 0x7f` group adds 32 i32 locals at
-@@ -8798,22 +12660,138 @@ std::vector<u8> BuildWasmCachedInterpreterBlockBody(std::span<const PPCAnalyst::
+@@ -8798,22 +12663,138 @@ std::vector<u8> BuildWasmCachedInterpreterBlockBody(std::span<const PPCAnalyst::
    s_fp_state_locals.active = false;
    s_fp_state_locals.msr_offset = layout.msr_offset;
    s_fp_state_locals.spr_offset = layout.spr_offset;
@@ -6596,7 +6595,7 @@ index e714813..bc7255a 100644
    {
      body = std::vector<u8>{0x06, 0x03, 0x7f, 0x02, 0x7e, 0x01, 0x7c, 0x01, 0x7f, 0x20, 0x7f,
                             static_cast<u8>(0x01 + WASM_FP_STATE_SLOTS), 0x7f};
-@@ -8833,8 +12811,31 @@ std::vector<u8> BuildWasmCachedInterpreterBlockBody(std::span<const PPCAnalyst::
+@@ -8833,8 +12814,31 @@ std::vector<u8> BuildWasmCachedInterpreterBlockBody(std::span<const PPCAnalyst::
    if (s_gpr_rc.active)
    {
      BitSet32 used_gprs;
@@ -6628,7 +6627,7 @@ index e714813..bc7255a 100644
      for (int bit : used_gprs)
      {
        if (bit < 0 || bit >= 32)
-@@ -8846,38 +12847,263 @@ std::vector<u8> BuildWasmCachedInterpreterBlockBody(std::span<const PPCAnalyst::
+@@ -8846,38 +12850,263 @@ std::vector<u8> BuildWasmCachedInterpreterBlockBody(std::span<const PPCAnalyst::
        EmitU32Leb(body, layout.gpr_offset + static_cast<u32>(bit) * static_cast<u32>(sizeof(u32)));
        EmitLocalSet(body, WASM_GPR_LOCAL_BASE + static_cast<u32>(bit));
      }
@@ -6897,7 +6896,7 @@ index e714813..bc7255a 100644
        {
          if (record_emit_failure)
          {
-@@ -8888,40 +13114,98 @@ std::vector<u8> BuildWasmCachedInterpreterBlockBody(std::span<const PPCAnalyst::
+@@ -8888,40 +13117,98 @@ std::vector<u8> BuildWasmCachedInterpreterBlockBody(std::span<const PPCAnalyst::
              s_wasm_emit_fail_sample_pcs[key] = op.address;
          }
          s_gpr_rc.active = false;  // §28cx C1: don't leak cache state on abort
@@ -7001,7 +7000,7 @@ index e714813..bc7255a 100644
    s_fmh_plan.active = false;  // §28cz: hoist plan is per-block; clear on exit
    s_fmh_plan.ops.clear();
    return body;
-@@ -9004,6 +13288,12 @@ WasmStateLayout MakeWasmBlockTestLayout(PowerPC::PowerPCState& state, u8* ram, u
+@@ -9004,6 +13291,12 @@ WasmStateLayout MakeWasmBlockTestLayout(PowerPC::PowerPCState& state, u8* ram, u
        ram_size,
        0,
        0,
@@ -7014,7 +7013,7 @@ index e714813..bc7255a 100644
    };
  }
  
-@@ -9079,19 +13369,98 @@ struct CachedInterpreter::WasmTemplatePool
+@@ -9079,19 +13372,98 @@ struct CachedInterpreter::WasmTemplatePool
      }
    };
  
@@ -7114,7 +7113,7 @@ index e714813..bc7255a 100644
  };
  #endif
  
-@@ -9103,6 +13472,10 @@ CachedInterpreter::~CachedInterpreter() = default;
+@@ -9103,6 +13475,10 @@ CachedInterpreter::~CachedInterpreter() = default;
  
  void CachedInterpreter::Init()
  {
@@ -7125,7 +7124,7 @@ index e714813..bc7255a 100644
  #if DOLPHIN_WEB_STATIC_EXIT_LINKS && DOLPHIN_WEB_STATIC_EXIT_LINK_STATS
    s_static_link_stats.Init();
  #endif
-@@ -9130,6 +13503,7 @@ void CachedInterpreter::Shutdown()
+@@ -9130,6 +13506,7 @@ void CachedInterpreter::Shutdown()
  #ifdef __EMSCRIPTEN__
    s_deferred_wasm_queues.erase(this);
    ResetWasmBatches();
@@ -7133,7 +7132,7 @@ index e714813..bc7255a 100644
    if (s_wasm_policy_owner == this)
      s_wasm_policy_owner = nullptr;
  #endif
-@@ -9213,56 +13587,245 @@ void CachedInterpreter::ExecuteOneBlock([[maybe_unused]] bool allow_redispatch)
+@@ -9213,56 +13590,260 @@ void CachedInterpreter::ExecuteOneBlock([[maybe_unused]] bool allow_redispatch)
  #if defined(__EMSCRIPTEN__) && !DOLPHIN_WEB_STATIC_EXIT_LINK_STATS
      // Keep the original source key even if a prefix runs here and the rest
      // of the stream needs the general callback loop.
@@ -7144,13 +7143,13 @@ index e714813..bc7255a 100644
 +    struct L1DispatchSlot
 +    {
 +      u32 pc = 0xffffffffu;
++      u32 features = 0;
 +      const u8* entry = nullptr;
 +    };
 +    struct L1DispatchCache
 +    {
 +      const CachedInterpreter* owner = nullptr;
 +      u64 epoch = 0;
-+      u32 features = 0;
 +      std::array<L1DispatchSlot, L1_DISPATCH_SIZE> slots{};
 +    };
 +    static thread_local L1DispatchCache s_l1_dispatch;
@@ -7165,23 +7164,36 @@ index e714813..bc7255a 100644
 +        !DolphinWebHelperDisabled(DOLPHIN_WEB_DISABLE_WASM_SLOT_ARGUMENT);
 +    const auto sync_dispatch_caches = [&](u64 cur_epoch, u32 cur_features) {
 +      if (compact_dispatch && cur_epoch != 0 &&
-+          (l1_dispatch.owner != this || l1_dispatch.epoch != cur_epoch ||
-+           l1_dispatch.features != cur_features)) [[unlikely]]
++          (l1_dispatch.owner != this || l1_dispatch.epoch != cur_epoch)) [[unlikely]]
 +      {
 +        l1_dispatch.slots.fill({});
 +        l1_dispatch.owner = this;
 +        l1_dispatch.epoch = cur_epoch;
-+        l1_dispatch.features = cur_features;
 +      }
 +      if (fast_chain_enabled && cur_epoch != 0 &&
-+          (cur_features & WASM_FAST_CHAIN_PERFMON_BIT) == 0 &&
-+          (s_wasm_fast_chain.owner != this || s_wasm_fast_chain.epoch != cur_epoch ||
-+           s_wasm_fast_chain.features != cur_features)) [[unlikely]]
++          (cur_features & WASM_FAST_CHAIN_PERFMON_BIT) == 0)
 +      {
-+        s_wasm_fast_chain.slots.fill({});
-+        s_wasm_fast_chain.owner = this;
-+        s_wasm_fast_chain.epoch = cur_epoch;
-+        s_wasm_fast_chain.features = cur_features;
++        if (s_wasm_fast_chain.owner != this || s_wasm_fast_chain.epoch != cur_epoch) [[unlikely]]
++        {
++          s_wasm_fast_chain.slots.fill({});
++          s_wasm_fast_chain.owner = this;
++          s_wasm_fast_chain.epoch = cur_epoch;
++          s_wasm_fast_chain.features = cur_features;
++          s_wasm_fast_chain.feature_mismatch_streak = 0;
++        }
++        else if (s_wasm_fast_chain.features == cur_features)
++        {
++          if (s_wasm_fast_chain.feature_mismatch_streak > 0)
++            --s_wasm_fast_chain.feature_mismatch_streak;
++        }
++        else if (++s_wasm_fast_chain.feature_mismatch_streak >= 64u) [[unlikely]]
++        {
++          // Sustained feature_flags change (not a transient real-mode exception
++          // vector such as Decrementer/External + rfi): adopt the new feature set.
++          s_wasm_fast_chain.slots.fill({});
++          s_wasm_fast_chain.features = cur_features;
++          s_wasm_fast_chain.feature_mismatch_streak = 0;
++        }
 +      }
 +    };
 +    sync_dispatch_caches(epoch, features);
@@ -7285,7 +7297,8 @@ index e714813..bc7255a 100644
            cycles = counts & 0x7fff;
 +          u32 chain_budget = 0;
 +          if (fast_chain_enabled && cycles == 0 && epoch != 0 &&
-+              (features & WASM_FAST_CHAIN_PERFMON_BIT) == 0)
++              (features & WASM_FAST_CHAIN_PERFMON_BIT) == 0 &&
++              s_wasm_fast_chain.features == features)
 +          {
 +            auto& fslot = s_wasm_fast_chain.slots[((block_pc >> 2) ^ (block_pc >> 13)) &
 +                                                  WASM_FAST_CHAIN_MASK];
@@ -7365,7 +7378,8 @@ index e714813..bc7255a 100644
 +                  : reinterpret_cast<std::uintptr_t>(&ppc_state));
 +          u32 chain_budget = 0;
 +          if (fast_chain_enabled && cycles == 0 && epoch != 0 &&
-+              (features & WASM_FAST_CHAIN_PERFMON_BIT) == 0)
++              (features & WASM_FAST_CHAIN_PERFMON_BIT) == 0 &&
++              s_wasm_fast_chain.features == features)
 +          {
 +            if (operands.batch_slot == 0 &&
 +                (counts >= WASM_BATCH_HIT_THRESHOLD || !s_wasm_block_bodies.contains(operands.handle)))
@@ -7394,7 +7408,7 @@ index e714813..bc7255a 100644
          // Consume actual records, including specialized D-forms. Leave any
          // unrecognized callback (e.g. CheckIdle) at the head of the remainder.
          while (tag == AnyCallbackCast(FastInteger))
-@@ -9298,6 +13861,18 @@ void CachedInterpreter::ExecuteOneBlock([[maybe_unused]] bool allow_redispatch)
+@@ -9298,6 +13879,18 @@ void CachedInterpreter::ExecuteOneBlock([[maybe_unused]] bool allow_redispatch)
              break;
            end = reinterpret_cast<const EndBlockOperands<false>*>(normal_entry + sizeof(AnyCallback));
          }
@@ -7413,7 +7427,7 @@ index e714813..bc7255a 100644
          else if (tag)
            break;
  
-@@ -9307,43 +13882,115 @@ void CachedInterpreter::ExecuteOneBlock([[maybe_unused]] bool allow_redispatch)
+@@ -9307,43 +13900,115 @@ void CachedInterpreter::ExecuteOneBlock([[maybe_unused]] bool allow_redispatch)
            cycles = end->downcount;
            loads = end->num_load_stores;
            fp = end->num_fp_inst;
@@ -7505,7 +7519,7 @@ index e714813..bc7255a 100644
 +        {
 +          auto& l1_slot =
 +              l1_dispatch.slots[((next_pc >> 2) ^ (next_pc >> 13)) & L1_DISPATCH_MASK];
-+          if (l1_slot.pc == next_pc)
++          if (l1_slot.pc == next_pc && l1_slot.features == features)
 +          {
 +            next = l1_slot.entry;
 +          }
@@ -7513,7 +7527,7 @@ index e714813..bc7255a 100644
 +          {
 +            next = m_block_cache.LookupCompactEntry(next_pc, ppc_state.feature_flags);
 +            if (next)
-+              l1_slot = {next_pc, next};
++              l1_slot = {next_pc, features, next};
 +          }
 +        }
 +        else
@@ -7538,7 +7552,7 @@ index e714813..bc7255a 100644
      static_link_scope.BeginBlock(epoch, features);
  #else
      static_link_scope.BeginBlock(m_block_cache.StaticLinkEpoch(),
-@@ -9365,6 +14012,9 @@ void CachedInterpreter::ExecuteOneBlock([[maybe_unused]] bool allow_redispatch)
+@@ -9365,6 +14030,9 @@ void CachedInterpreter::ExecuteOneBlock([[maybe_unused]] bool allow_redispatch)
        if (const auto distance =
                RunWasmBlock(ppc_state, *reinterpret_cast<const WasmBlockOperands*>(payload)))
        {
@@ -7548,7 +7562,7 @@ index e714813..bc7255a 100644
          normal_entry += distance;
          continue;
        }
-@@ -9386,11 +14036,49 @@ void CachedInterpreter::ExecuteOneBlock([[maybe_unused]] bool allow_redispatch)
+@@ -9386,11 +14054,49 @@ void CachedInterpreter::ExecuteOneBlock([[maybe_unused]] bool allow_redispatch)
      {
        if (FastLeafHelper(ppc_state, *reinterpret_cast<const LeafHelperOperands*>(payload)))
        {
@@ -7598,7 +7612,7 @@ index e714813..bc7255a 100644
  #endif
      if (callback == AnyCallbackCast(Interpret<false>)) [[likely]]
      {
-@@ -9690,6 +14378,8 @@ void CachedInterpreter::Run()
+@@ -9690,6 +14396,8 @@ void CachedInterpreter::Run()
      // The compile budget has been replenished and no cached callback is active.
      RetryDeferredWasmBlocks(*this);
      MaybeBuildWasmBatch();
@@ -7607,7 +7621,7 @@ index e714813..bc7255a 100644
      // Start new timing slice
      // Metrics-off runs avoid all per-slice clocks. BeginSlice also resets
      // the exclusive wait/work attribution for this one CoreTiming slice.
-@@ -9707,6 +14397,9 @@ void CachedInterpreter::Run()
+@@ -9707,6 +14415,9 @@ void CachedInterpreter::Run()
      {
        ExecuteOneBlock();
      } while (m_ppc_state.downcount > 0 && *state_ptr == CPU::State::Running);
@@ -7617,7 +7631,7 @@ index e714813..bc7255a 100644
  #if DOLPHIN_WEB_STATIC_EXIT_LINKS && DOLPHIN_WEB_STATIC_EXIT_LINK_STATS
      s_static_link_stats.Slice();
  #endif
-@@ -9808,6 +14501,7 @@ template <bool write_pc>
+@@ -9808,6 +14519,7 @@ template <bool write_pc>
  s32 CachedInterpreter::Interpret(PowerPC::PowerPCState& ppc_state,
                                   const InterpretOperands& operands)
  {
@@ -7625,7 +7639,7 @@ index e714813..bc7255a 100644
    if constexpr (write_pc)
    {
      ppc_state.pc = operands.current_pc;
-@@ -9821,6 +14515,7 @@ template <bool write_pc>
+@@ -9821,6 +14533,7 @@ template <bool write_pc>
  s32 CachedInterpreter::InterpretAndCheckExceptions(
      PowerPC::PowerPCState& ppc_state, const InterpretAndCheckExceptionsOperands& operands)
  {
@@ -7633,7 +7647,7 @@ index e714813..bc7255a 100644
    if constexpr (write_pc)
    {
      ppc_state.pc = operands.current_pc;
-@@ -9841,6 +14536,7 @@ s32 CachedInterpreter::InterpretAndCheckExceptions(
+@@ -9841,6 +14554,7 @@ s32 CachedInterpreter::InterpretAndCheckExceptions(
  s32 CachedInterpreter::HLEFunction(PowerPC::PowerPCState& ppc_state,
                                     const HLEFunctionOperands& operands)
  {
@@ -7641,7 +7655,7 @@ index e714813..bc7255a 100644
    const auto& [system, current_pc, hook_index] = operands;
    ppc_state.pc = current_pc;
    HLE::Execute(Core::CPUThreadGuard{system}, current_pc, hook_index);
-@@ -10227,6 +14923,17 @@ bool CachedInterpreter::TryWriteLeafHelper(PowerPC::PowerPCManager& power_pc)
+@@ -10227,6 +14941,17 @@ bool CachedInterpreter::TryWriteLeafHelper(PowerPC::PowerPCManager& power_pc)
  
    if (last.hex == 0x4e800020)  // blr
    {
@@ -7659,7 +7673,7 @@ index e714813..bc7255a 100644
      const u32 count = size - 1;
      u32 kind;
      switch (first.OPCD)
-@@ -10853,6 +15560,13 @@ DOLPHIN_WEB_FAST_BRANCH_INLINE s32 CachedInterpreter::FastBranch(
+@@ -10853,6 +15578,13 @@ DOLPHIN_WEB_FAST_BRANCH_INLINE s32 CachedInterpreter::FastBranch(
  {
    const auto& [power_pc, current_pc, inst] = operands;
    (void)power_pc;
@@ -7673,7 +7687,7 @@ index e714813..bc7255a 100644
    ppc_state.pc = current_pc;
    ppc_state.npc = current_pc + 4;
  
-@@ -11049,30 +15763,38 @@ s32 CachedInterpreter::FastInteger(PowerPC::PowerPCState& ppc_state,
+@@ -11049,30 +15781,38 @@ s32 CachedInterpreter::FastInteger(PowerPC::PowerPCState& ppc_state,
      FastUpdateCR0(ppc_state, ppc_state.gpr[inst.RA]);
      break;
    case 32 + D_FORM_OPCODE_OFFSET:  // lwz
@@ -7712,7 +7726,7 @@ index e714813..bc7255a 100644
      TryFastRamWordLoadStore(Core::System::GetInstance(), ppc_state, inst);
      break;
    case 34:  // lbz
-@@ -11085,10 +15807,12 @@ s32 CachedInterpreter::FastInteger(PowerPC::PowerPCState& ppc_state,
+@@ -11085,10 +15825,12 @@ s32 CachedInterpreter::FastInteger(PowerPC::PowerPCState& ppc_state,
    case 43:  // lhau
    case 44:  // sth
    case 45:  // sthu
@@ -7725,7 +7739,7 @@ index e714813..bc7255a 100644
      TryFastRamMultiwordLoadStore(Core::System::GetInstance(), ppc_state, inst);
      break;
    case 31:
-@@ -11101,6 +15825,7 @@ s32 CachedInterpreter::FastInteger(PowerPC::PowerPCState& ppc_state,
+@@ -11101,6 +15843,7 @@ s32 CachedInterpreter::FastInteger(PowerPC::PowerPCState& ppc_state,
      case 55:   // lwzux
      case 151:  // stwx
      case 183:  // stwux
@@ -7733,7 +7747,7 @@ index e714813..bc7255a 100644
        TryFastRamWordLoadStore(Core::System::GetInstance(), ppc_state, inst);
        break;
      case 87:   // lbzx
-@@ -11113,6 +15838,7 @@ s32 CachedInterpreter::FastInteger(PowerPC::PowerPCState& ppc_state,
+@@ -11113,6 +15856,7 @@ s32 CachedInterpreter::FastInteger(PowerPC::PowerPCState& ppc_state,
      case 375:  // lhaux
      case 407:  // sthx
      case 439:  // sthux
@@ -7741,7 +7755,7 @@ index e714813..bc7255a 100644
        TryFastRamByteHalfLoadStore(Core::System::GetInstance(), ppc_state, inst);
        break;
      case 28:  // andx
-@@ -12606,9 +17332,21 @@ DOLPHIN_WEB_DIRECT_WASM_BLOCK_INLINE s32 CachedInterpreter::RunWasmBlock(
+@@ -12606,9 +17350,21 @@ DOLPHIN_WEB_DIRECT_WASM_BLOCK_INLINE s32 CachedInterpreter::RunWasmBlock(
  
  void CachedInterpreter::ResetWasmBatches(bool clear_templates)
  {
@@ -7763,7 +7777,7 @@ index e714813..bc7255a 100644
    if (clear_templates && m_wasm_templates)
    {
      m_wasm_templates->ClearIndex();
-@@ -12616,11 +17354,296 @@ void CachedInterpreter::ResetWasmBatches(bool clear_templates)
+@@ -12616,23 +17372,306 @@ void CachedInterpreter::ResetWasmBatches(bool clear_templates)
      // outside any executing callback, may fill them again.
      m_wasm_templates->used = 0;
      m_wasm_templates->records = m_wasm_templates->cases = m_wasm_templates->functions = 0;
@@ -7773,11 +7787,20 @@ index e714813..bc7255a 100644
  
  void CachedInterpreter::MaybeBuildWasmBatch()
  {
-+  static const bool allow_groups = DolphinWeb_GroupWasmBatches() != 0;
-+  const bool grouped =
-+      allow_groups && !DolphinWebHelperDisabled(DOLPHIN_WEB_DISABLE_WASM_BATCH_GROUPS);
-+  const bool large_groups =
-+      grouped && !DolphinWebHelperDisabled(DOLPHIN_WEB_DISABLE_LARGE_BATCH_GROUPS);
+-  if (s_wasm_batch_pending.empty())
++  if ((!m_wasm_templates || m_wasm_templates->prebatch_items.empty()) &&
++      s_wasm_batch_pending.empty())
+     return;
+-  if (DolphinWebHelperDisabled(DOLPHIN_WEB_DISABLE_WASM_BATCH))
+-  {
+-    ResetWasmBatches(false);  // Already promoted records remain callable.
+-    return;
+-  }
+   static const bool allow_groups = DolphinWeb_GroupWasmBatches() != 0;
+   const bool grouped =
+       allow_groups && !DolphinWebHelperDisabled(DOLPHIN_WEB_DISABLE_WASM_BATCH_GROUPS);
+   const bool large_groups =
+       grouped && !DolphinWebHelperDisabled(DOLPHIN_WEB_DISABLE_LARGE_BATCH_GROUPS);
 +  const bool slot_argument = !DolphinWebHelperDisabled(DOLPHIN_WEB_DISABLE_WASM_SLOT_ARGUMENT);
 +  const bool share = grouped && slot_argument &&
 +                     !DolphinWebHelperDisabled(DOLPHIN_WEB_DISABLE_WASM_BODY_SHARING);
@@ -8057,22 +8080,17 @@ index e714813..bc7255a 100644
 +    }
 +  }
 +
-   if (s_wasm_batch_pending.empty())
-     return;
-   if (DolphinWebHelperDisabled(DOLPHIN_WEB_DISABLE_WASM_BATCH))
-@@ -12628,11 +17651,6 @@ void CachedInterpreter::MaybeBuildWasmBatch()
-     ResetWasmBatches(false);  // Already promoted records remain callable.
-     return;
-   }
--  static const bool allow_groups = DolphinWeb_GroupWasmBatches() != 0;
--  const bool grouped =
--      allow_groups && !DolphinWebHelperDisabled(DOLPHIN_WEB_DISABLE_WASM_BATCH_GROUPS);
--  const bool large_groups =
--      grouped && !DolphinWebHelperDisabled(DOLPHIN_WEB_DISABLE_LARGE_BATCH_GROUPS);
++  if (s_wasm_batch_pending.empty())
++    return;
++  if (DolphinWebHelperDisabled(DOLPHIN_WEB_DISABLE_WASM_BATCH))
++  {
++    ResetWasmBatches(false);  // Already promoted records remain callable.
++    return;
++  }
    const auto limit = large_groups ? 2 * WASM_BATCH_MAX : WASM_BATCH_MAX;
    const auto target = grouped ? limit : WASM_BATCH_MIN;
    const auto pending = s_wasm_batch_pending.size();
-@@ -12645,9 +17663,6 @@ void CachedInterpreter::MaybeBuildWasmBatch()
+@@ -12645,9 +17684,6 @@ void CachedInterpreter::MaybeBuildWasmBatch()
      return;
    s_wasm_batch_wait_slices = 0;
  
@@ -8082,7 +8100,7 @@ index e714813..bc7255a 100644
    if (share && !m_wasm_templates)
      m_wasm_templates = std::make_unique<WasmTemplatePool>();
    auto* const pool = share ? m_wasm_templates.get() : nullptr;
-@@ -12666,13 +17681,13 @@ void CachedInterpreter::MaybeBuildWasmBatch()
+@@ -12666,13 +17702,13 @@ void CachedInterpreter::MaybeBuildWasmBatch()
      Target* target;
      bool templated;
    };
@@ -8098,7 +8116,7 @@ index e714813..bc7255a 100644
    std::size_t consumed = 0;
    for (; consumed < pending && members.size() < limit; ++consumed)
    {
-@@ -12691,8 +17706,6 @@ void CachedInterpreter::MaybeBuildWasmBatch()
+@@ -12691,8 +17727,6 @@ void CachedInterpreter::MaybeBuildWasmBatch()
        if (ScanWasmBody(body->second, nullptr, &shape) &&
            pool->bytes + shape.code.size() <= WasmTemplatePool::MAX_BYTES)
        {
@@ -8107,7 +8125,7 @@ index e714813..bc7255a 100644
          const auto [it, fresh] = pool->targets.try_emplace(std::move(shape.code));
          destination = &it->second;
          if (fresh)
-@@ -12715,25 +17728,94 @@ void CachedInterpreter::MaybeBuildWasmBatch()
+@@ -12715,25 +17749,94 @@ void CachedInterpreter::MaybeBuildWasmBatch()
    if (members.empty())
      return;
  
@@ -8214,7 +8232,7 @@ index e714813..bc7255a 100644
      for (u32 i = 0; i < size; ++i)
        body.insert(body.end(), {0x02, 0x40});  // block (empty)
      if (slot_argument)
-@@ -12741,10 +17823,9 @@ void CachedInterpreter::MaybeBuildWasmBatch()
+@@ -12741,10 +17844,9 @@ void CachedInterpreter::MaybeBuildWasmBatch()
        // Only transient batches belong to this interpreter. Leave the selector
        // on the stack and restore the normal meaning of local 0 for every member.
        EmitLocalGet(body, 0);
@@ -8226,7 +8244,7 @@ index e714813..bc7255a 100644
          EmitI32Const(body, ~63u);
          body.push_back(0x71);
          EmitLocalSet(body, WasmBodyTemplate::LOCAL);
-@@ -12765,17 +17846,41 @@ void CachedInterpreter::MaybeBuildWasmBatch()
+@@ -12765,17 +17867,41 @@ void CachedInterpreter::MaybeBuildWasmBatch()
      for (u32 i = 0; i + 1 < size; ++i)
        EmitU32Leb(body, i);
      EmitU32Leb(body, size - 1);
@@ -8272,7 +8290,7 @@ index e714813..bc7255a 100644
    const int handle = count ? CompileWasmCachedInterpreterBlockForTest(bytes, false) : 0;
    if (count && handle <= 0)
    {
-@@ -12804,6 +17909,8 @@ void CachedInterpreter::MaybeBuildWasmBatch()
+@@ -12804,6 +17930,8 @@ void CachedInterpreter::MaybeBuildWasmBatch()
      if (slot_argument)
        operands->UseSlotArgument();
    }
@@ -8281,7 +8299,7 @@ index e714813..bc7255a 100644
    const u32 promoted = static_cast<u32>(members.size());
    const u32 blocks =
        s_wasm_batched_block_count.fetch_add(promoted, std::memory_order_relaxed) + promoted;
-@@ -12833,32 +17940,29 @@ void CachedInterpreter::MaybeBuildWasmBatch()
+@@ -12833,32 +17961,29 @@ void CachedInterpreter::MaybeBuildWasmBatch()
  
  bool CachedInterpreter::TryWriteWasmBlock(u32 nextPC)
  {
@@ -8332,7 +8350,7 @@ index e714813..bc7255a 100644
    if (IsProfilingEnabled())
    {
      LogWasmBlockReject("profiling", nullptr, 0, js.blockStart, code_block.m_num_instructions);
-@@ -12874,6 +17978,30 @@ bool CachedInterpreter::TryWriteWasmBlock(u32 nextPC)
+@@ -12874,6 +17999,30 @@ bool CachedInterpreter::TryWriteWasmBlock(u32 nextPC)
      LogWasmBlockReject("empty", nullptr, 0, js.blockStart, code_block.m_num_instructions);
      return false;
    }
@@ -8363,7 +8381,7 @@ index e714813..bc7255a 100644
    if (code_block.m_num_instructions >= 4 &&
        m_code_buffer[0].address == MELEE_IDLE_POLL_LOOP_PC &&
        m_code_buffer[0].inst.hex == 0x4be74829 &&
-@@ -12971,7 +18099,883 @@ bool CachedInterpreter::TryWriteWasmBlock(u32 nextPC)
+@@ -12971,7 +18120,883 @@ bool CachedInterpreter::TryWriteWasmBlock(u32 nextPC)
    bool did_merge = false;
    u32 merge_downcount = 0, merge_loadstores = 0, merge_fpinst = 0, merge_next_pc = 0;
    bool merge_write_npc = false;
@@ -9248,7 +9266,7 @@ index e714813..bc7255a 100644
    {
      ++s_wasm_block_too_short_count;
      if (prefix_ended_block)
-@@ -13155,6 +19159,11 @@ bool CachedInterpreter::TryWriteWasmBlock(u32 nextPC)
+@@ -13155,6 +19180,11 @@ bool CachedInterpreter::TryWriteWasmBlock(u32 nextPC)
    const bool compiled_block_ends_with_branch =
        !did_merge && prefix_count > 0 && m_code_buffer[prefix_count - 1].canEndBlock;
  
@@ -9260,7 +9278,7 @@ index e714813..bc7255a 100644
    const auto state_base = reinterpret_cast<std::uintptr_t>(&m_ppc_state);
    const WasmStateLayout layout = {
        static_cast<u32>(reinterpret_cast<std::uintptr_t>(&m_ppc_state.npc) - state_base),
-@@ -13183,22 +19192,308 @@ bool CachedInterpreter::TryWriteWasmBlock(u32 nextPC)
+@@ -13183,22 +19213,308 @@ bool CachedInterpreter::TryWriteWasmBlock(u32 nextPC)
        m_system.GetMemory().GetL1CacheSize(),
        static_cast<u32>(reinterpret_cast<std::uintptr_t>(m_system.GetMemory().GetEXRAM())),
        m_system.GetMemory().GetEXRAM() ? m_system.GetMemory().GetExRamSizeReal() : 0,
@@ -9573,7 +9591,7 @@ index e714813..bc7255a 100644
    const auto read_u32_index = static_cast<int>(
        reinterpret_cast<std::uintptr_t>(&DolphinWeb_CachedInterpreterReadU32));
    const auto write_u32_index = static_cast<int>(
-@@ -13256,36 +19551,56 @@ bool CachedInterpreter::TryWriteWasmBlock(u32 nextPC)
+@@ -13256,36 +19572,56 @@ bool CachedInterpreter::TryWriteWasmBlock(u32 nextPC)
  
    ++s_wasm_block_compile_count;
    bool cached_body = false;
@@ -9640,7 +9658,7 @@ index e714813..bc7255a 100644
    const bool fuse_end_block =
        did_merge || compiled_entire_block || compiled_block_ends_with_branch;
    // Keep one threshold in both dispatch paths. A cache hit still has to run
-@@ -13388,9 +19703,22 @@ bool CachedInterpreter::TryWriteWasmBlock(u32 nextPC)
+@@ -13388,9 +19724,22 @@ bool CachedInterpreter::TryWriteWasmBlock(u32 nextPC)
          Write(CheckIdle, {m_system.GetCoreTiming(), js.blockStart});
  #if DOLPHIN_WEB_STATIC_EXIT_LINKS
        if (op.canEndBlock)
@@ -9666,7 +9684,7 @@ index e714813..bc7255a 100644
  #else
  #line 11145
        if (op.canEndBlock)
-@@ -13627,6 +19955,11 @@ extern "C" const char* GetPpcWasmHelperStats()
+@@ -13627,6 +19976,11 @@ extern "C" const char* GetPpcWasmHelperStats()
        << " mixed:" << s_wasm_block_mixed_compile_count << "/" << MAX_WASM_MIXED_COMPILED_BLOCKS
        << " short:" << s_wasm_block_too_short_count << "/" << s_wasm_block_too_short_end_count
        << " merge:" << s_wasm_block_merge_count
@@ -9678,7 +9696,7 @@ index e714813..bc7255a 100644
        << " regalloc:" << s_wasm_regalloc_dead_store_skip_count
        << " emitfail:" << s_wasm_block_emit_fail_count
        << " compilefail:" << s_wasm_block_compile_fail_count
-@@ -14798,9 +21131,22 @@ bool CachedInterpreter::DoJit(u32 em_address, JitBlock* b, u32 nextPC)
+@@ -14798,9 +21152,22 @@ bool CachedInterpreter::DoJit(u32 em_address, JitBlock* b, u32 nextPC)
          continue;
  #endif
        if (op.canEndBlock)

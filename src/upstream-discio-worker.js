@@ -263,6 +263,12 @@ let wgpuAtomicPassReplay = true;
 let wgpuPresentHold = null;
 let wgpuPresentHoldTicks = null;
 let wgpuPresentHoldWakePending = false;
+const WGPU_DEFAULT_MAX_IN_FLIGHT_PRESENTS = 1;
+let wgpuMaxInFlightPresents = WGPU_DEFAULT_MAX_IN_FLIGHT_PRESENTS;
+let wgpuInFlightPresents = 0;
+let wgpuInFlightPresentGeneration = 0;
+let wgpuInFlightPresentWaitCount = 0;
+let wgpuInFlightPresentWakeScheduled = false;
 let wgpuProducerProfileRequested = false;
 let wgpuProducerProfileAvailable = false;
 let wgpuDrawProfileRequested = false;
@@ -771,6 +777,11 @@ function rendererDiagnosticsPayload() {
     wgpuOwnershipTrace: wgpuOwnershipTrace.snapshot(),
     wgpuSemanticRuntime: wgpuSemanticRuntime.snapshot(),
     wgpuVisualCadence: wgpuVisualCadenceSnapshot(),
+    wgpuBackpressure: {
+      maxInFlightPresents: wgpuMaxInFlightPresents,
+      inFlightPresents: wgpuInFlightPresents,
+      inFlightPresentWaitCount: wgpuInFlightPresentWaitCount,
+    },
   };
 }
 
@@ -977,6 +988,7 @@ async function handleMessage(type, payload) {
         wgpuPowerPreference: payload.wgpuPowerPreference,
         wgpuAtomicPassReplay: payload.wgpuAtomicPassReplay,
         wgpuPresentHoldMs: payload.wgpuPresentHoldMs,
+        wgpuMaxInFlightPresents: payload.wgpuMaxInFlightPresents,
         wgpuDiagnosticQuiet: payload.wgpuDiagnosticQuiet,
         wgpuProducerProfile: payload.wgpuProducerProfile,
         wgpuDrawProfile: payload.wgpuDrawProfile,
@@ -1050,6 +1062,9 @@ async function handleMessage(type, payload) {
       }
       return framePayload();
     case "reset":
+      wgpuInFlightPresentGeneration += 1;
+      wgpuInFlightPresents = 0;
+      wgpuInFlightPresentWakeScheduled = false;
       forceWgpuMappedDrainLifecycle(WGPU_MAPPED_DRAIN_FORCE_REASONS.RESET);
       wgpuSparseUbo?.reset("core-reset");
       if (wgpuUboComputeProjectionActive) {
@@ -1518,6 +1533,7 @@ async function loadCore({
   wgpuPowerPreference: requestedWgpuPowerPreference = "high-performance",
   wgpuAtomicPassReplay: requestedWgpuAtomicPassReplay = true,
   wgpuPresentHoldMs: requestedWgpuPresentHoldMs = 0,
+  wgpuMaxInFlightPresents: requestedWgpuMaxInFlightPresents = WGPU_DEFAULT_MAX_IN_FLIGHT_PRESENTS,
   wgpuDiagnosticQuiet: requestedWgpuDiagnosticQuiet = false,
   wgpuProducerProfile: requestedWgpuProducerProfile = false,
   wgpuDrawProfile: requestedWgpuDrawProfile = false,
@@ -1735,6 +1751,13 @@ async function loadCore({
   wgpuDeepReplayDiagnostics = Boolean(requestedWgpuDeepReplayDiagnostics);
   wgpuDetachedPresenter = Boolean(requestedWgpuDetachedPresenter);
   wgpuDetachedBitmapPending = false;
+  wgpuInFlightPresentGeneration += 1;
+  wgpuInFlightPresents = 0;
+  wgpuInFlightPresentWaitCount = 0;
+  wgpuInFlightPresentWakeScheduled = false;
+  wgpuMaxInFlightPresents = Number.isFinite(Number(requestedWgpuMaxInFlightPresents))
+    ? Math.max(0, Math.trunc(Number(requestedWgpuMaxInFlightPresents)))
+    : WGPU_DEFAULT_MAX_IN_FLIGHT_PRESENTS;
   wgpuLoadEpochFence = Boolean(requestedWgpuLoadEpochFence);
   wgpuLoadFenceActive = false;
   wgpuReplayPumpEnabled = Boolean(requestedWgpuReplayPump);
@@ -3584,6 +3607,9 @@ function maybeCreateCausalTelemetry(videoStats, { force = false } = {}) {
       ownershipTrace: wgpuOwnershipTrace.snapshot(),
       semanticRuntime: wgpuSemanticRuntime.snapshot(),
       registered: Boolean(webGpuCmdRing),
+      maxInFlightPresents: wgpuMaxInFlightPresents,
+      inFlightPresents: wgpuInFlightPresents,
+      inFlightPresentWaitCount: wgpuInFlightPresentWaitCount,
       stateCacheEnabled: wgpuStateCacheEnabled,
       uboCacheEnabled: wgpuUboCacheEnabled,
       uniformFastEnabled: wgpuUniformFastEnabled,
@@ -7330,9 +7356,11 @@ function startWgpuReplayPump() {
     } else {
       webGpuCausalStats.replayPumpEmptyPollCount += 1;
     }
+    const inFlightBlocked = !wgpuLoadFenceActive && wgpuMaxInFlightPresents > 0 &&
+      wgpuInFlightPresents >= wgpuMaxInFlightPresents;
     scheduleWgpuReplayPump(
       pump,
-      write === read || wgpuMappedCapacityBlocked ? 4 : 0
+      write === read || wgpuMappedCapacityBlocked || inFlightBlocked ? 4 : 0
     );
   };
   scheduleWgpuReplayPump(pump, 0);
@@ -7389,6 +7417,9 @@ function cancelWgpuReplayPump() {
 }
 
 function clearWgpuReplayStateAfterDeviceLoss() {
+  wgpuInFlightPresentGeneration += 1;
+  wgpuInFlightPresents = 0;
+  wgpuInFlightPresentWakeScheduled = false;
   wgpuMappedStagingGeneration += 1;
   resetWgpuMappedDrainCoalescing(WGPU_MAPPED_DRAIN_FORCE_REASONS.DEVICE_LOSS);
   wgpuUploadAttribution.cancelCapacityWait();
@@ -10471,6 +10502,11 @@ function drainWebGpuCmdRing(source = "presentation") {
       wgpuMappedRemapPromises.size > 0) {
     return;
   }
+  if (!wgpuLoadFenceActive && wgpuMaxInFlightPresents > 0 &&
+      wgpuInFlightPresents >= wgpuMaxInFlightPresents) {
+    wgpuInFlightPresentWaitCount += 1;
+    return;
+  }
   if (wgpuPresentHold && !wgpuLoadFenceActive &&
       wgpuPresentHold.isWaiting(currentWgpuReadIndex(ring), performance.now())) {
     return;
@@ -10724,6 +10760,7 @@ function drainWebGpuCmdRing(source = "presentation") {
   };
   let errScope = false;
   let mappedCapacityHold = false;
+  let presentInFlightHold = false;
   // One-shot present-path diagnostic: per-pass tally of pipeline/bind/
   // draw activity for the backbuffer (fb=0) and XFB-format (fb=47)
   // passes — tells us whether the present/XFB-copy draw actually runs.
@@ -13592,6 +13629,29 @@ function drainWebGpuCmdRing(source = "presentation") {
           cmdRingOwnsCanvas = true;
           recordPresentedFrame(api?.getFrame?.() ?? 0);
           scheduleDetachedWgpuBitmap(q);
+          if (wgpuMaxInFlightPresents > 0 && typeof q?.onSubmittedWorkDone === "function") {
+            wgpuInFlightPresents += 1;
+            const inFlightGen = wgpuInFlightPresentGeneration;
+            Promise.resolve(q.onSubmittedWorkDone()).catch(() => {}).finally(() => {
+              if (inFlightGen !== wgpuInFlightPresentGeneration) return;
+              wgpuInFlightPresents = Math.max(0, wgpuInFlightPresents - 1);
+              if (webGpuCmdRing && !wgpuReplayFatal &&
+                  wgpuInFlightPresents < wgpuMaxInFlightPresents &&
+                  !wgpuInFlightPresentWakeScheduled) {
+                wgpuInFlightPresentWakeScheduled = true;
+                queueMicrotask(() => {
+                  wgpuInFlightPresentWakeScheduled = false;
+                  if (webGpuCmdRing && !wgpuReplayFatal &&
+                      wgpuInFlightPresents < wgpuMaxInFlightPresents) {
+                    drainWebGpuCmdRing("pump");
+                  }
+                });
+              }
+            });
+            if (wgpuInFlightPresents >= wgpuMaxInFlightPresents) {
+              presentInFlightHold = true;
+            }
+          }
           webGpuExecStats.present++;
           if (webGpuExecStats.present - webGpuExecStats.lastLog >= 120) {
             webGpuExecStats.lastLog = webGpuExecStats.present;
@@ -13753,6 +13813,10 @@ function drainWebGpuCmdRing(source = "presentation") {
       });
     }
     read = (read + 1) >>> 0;
+    if (presentInFlightHold && !wgpuLoadFenceActive) {
+      wgpuInFlightPresentWaitCount += 1;
+      break;
+    }
     if (wgpuReplayBudgetMs > 0) {
       if (op === WGPU_CMD_OP_BEGIN_PASS) protocolPassDepth += 1;
       if (op === WGPU_CMD_OP_END_PASS) protocolPassDepth = Math.max(0, protocolPassDepth - 1);

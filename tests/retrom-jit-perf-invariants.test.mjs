@@ -382,14 +382,65 @@ test('Wii region-free WAD fallback and Wii JIT perf patches stay strictly generi
   assert.match(revZPatch, /\+    if \(!g_backend_info\.bSupportsReversedDepthRange\)\n       code\.Write\("  tex_sample\.x = 1\.0 - tex_sample\.x;\\n"\);/);
   assert.match(revZPatch, /\+    if \(!g_backend_info\.bSupportsReversedDepthRange\)\n       out\.Write\("  tex_sample\.x = 1\.0 - tex_sample\.x;\\n"\);/);
 
+  // Dispatch caches stay hot across transient exception-vector feature_flags flips (0002).
+  assert.match(jitWiiPatch, /struct L1DispatchSlot[\s\S]*?u32 features = 0;/);
+  assert.match(jitWiiPatch, /u32 feature_mismatch_streak = 0;/);
+  assert.match(jitWiiPatch, /--s_wasm_fast_chain\.feature_mismatch_streak;/);
+  assert.match(jitWiiPatch, /if \(s_deferred_wasm_queues\.empty\(\)\)/);
+
+  // 0010: Korean Wii disc region fallback when 0x4E000 header is stamped NTSC_J/Unknown.
+  const korRegionPatch = readFileSync(
+    join(root, 'patches/dolphin-wasm/retrom/0010-retrom-wii-korean-disc-region-fallback.patch'),
+    'utf8'
+  );
+  assert.match(korRegionPatch, /if \(region == Region::NTSC_J \|\| region == Region::Unknown\)/);
+  assert.match(
+    korRegionPatch,
+    /CountryCodeToRegion\(static_cast<u8>\(game_id\[3\]\), Platform::WiiDisc\) == Region::NTSC_K/
+  );
+
+  // 0011: STM devices return IPC_EINVAL (-4) for unknown ioctls (matching real Wii IOS).
+  const stmPatch = readFileSync(
+    join(root, 'patches/dolphin-wasm/retrom/0011-retrom-ios-stm-einval-on-unknown-ioctl.patch'),
+    'utf8'
+  );
+  assert.match(stmPatch, /\+    return_value = IPC_EINVAL;/);
+  assert.match(stmPatch, /\+    return IPCReply\(IPC_EINVAL\);/);
+  assert.equal(stmPatch.includes('NOTICE_LOG_FMT'), false, '0011 must not contain temporary debug logs');
+
+  // 0012: Wii BS2 direct boot clears initial DICVR.CVRINT left by disc insertion.
+  const cvrintPatch = readFileSync(
+    join(root, 'patches/dolphin-wasm/retrom/0012-retrom-wii-bs2-clear-boot-cvrint.patch'),
+    'utf8'
+  );
+  assert.match(
+    cvrintPatch,
+    /system\.GetDVDInterface\(\)\.ClearInterrupt\(DVD::DIInterruptType::CVRINT\);/
+  );
+
+  // Core standalone MotionPlus mode, Wii NAND directory creation, and bounded WebGPU present backpressure.
+  const workerSrc = readFileSync(join(root, 'src/upstream-discio-worker.js'), 'utf8');
+  assert.match(coreSrc, /constexpr int WIIMOTE_MODE_MOTIONPLUS = 7;/);
+  assert.match(coreSrc, /CreateDirectoryIfNeeded\(File::GetUserPath\(D_WIIROOT_IDX\) \+ nand_dir \+ "\/"\);/);
+  assert.match(coreSrc, /CreateDirectoryIfNeeded\(File::GetUserPath\(D_USER_IDX\) \+ "WiiSession\/"\);/);
+  assert.match(workerSrc, /const WGPU_DEFAULT_MAX_IN_FLIGHT_PRESENTS = 1;/);
+  assert.match(workerSrc, /wgpuMaxInFlightPresents > 0 && typeof q\?\.onSubmittedWorkDone === "function"/);
+  assert.equal(workerSrc.includes('wgpuRecentOps'), false, 'temporary wgpuRecentOps debug buffer must be removed');
+
   for (const gameId of [
     'GM8E01', 'GSAE01', 'PZLE01', 'GXXE01', 'GALE01', 'G4QE01',
-    'JADE', 'NAJ8', 'RMCP01', 'RMCE01', 'SF8P01', 'SF8E01', 'R3ME01', 'R3IJ01', 'SB4E01', 'SMNE01'
+    'JADE', 'NAJ8', 'RMCP01', 'RMCE01', 'SF8P01', 'SF8E01', 'R3ME01', 'R3IJ01', 'SB4E01', 'SMNE01',
+    'RODK01', 'SEKJ99', 'RZTW01', 'REVJ8P', 'RMVE69', 'RMGJ01', 'RNVW01', 'SB4W01'
   ]) {
     assert.equal(wadPatch.includes(gameId), false, `0007 patch must not branch on game ID ${gameId}`);
     assert.equal(jitWiiPatch.includes(gameId), false, `0002 patch must not branch on game ID ${gameId}`);
     assert.equal(blitPatch.includes(gameId), false, `0008 patch must not branch on game ID ${gameId}`);
     assert.equal(revZPatch.includes(gameId), false, `0009 patch must not branch on game ID ${gameId}`);
+    assert.equal(korRegionPatch.includes(gameId), false, `0010 patch must not branch on game ID ${gameId}`);
+    assert.equal(stmPatch.includes(gameId), false, `0011 patch must not branch on game ID ${gameId}`);
+    assert.equal(cvrintPatch.includes(gameId), false, `0012 patch must not branch on game ID ${gameId}`);
+    assert.equal(coreSrc.includes(gameId), false, `dolphin_web_core.cpp must not branch on game ID ${gameId}`);
+    assert.equal(workerSrc.includes(gameId), false, `discio worker must not branch on game ID ${gameId}`);
     assert.equal(discBridgeSrc.includes(gameId), false, `disc-bridge.mjs must not branch on game ID ${gameId}`);
   }
 });

@@ -1,0 +1,17 @@
+diff --git a/Source/Core/Core/Boot/Boot_BS2Emu.cpp b/Source/Core/Core/Boot/Boot_BS2Emu.cpp
+index 9999999999..aaaaaaaaaa 100644
+--- a/Source/Core/Core/Boot/Boot_BS2Emu.cpp
++++ b/Source/Core/Core/Boot/Boot_BS2Emu.cpp
+@@ -618,6 +618,12 @@ bool CBoot::EmulatedBS2_Wii(Core::System& system, const Core::CPUThreadGuard& gu
+ 
+   di->InitializeIfFirstTime();
+   di->ChangePartition(data_partition);
++  // Real Wii System Menu acknowledges the inserted disc and clears DICVR.CVRINT
++  // before launching a disc title. Direct BS2 boot inserts the disc after
++  // DVDInterface::Init() (CVR 1->0), which raises CVRINT; clear that boot-time
++  // transition so games calling DVDCheckDiskAsync/DVDLowGetCoverRegister do not
++  // mistake initial disc insertion for a mid-game cover-open/eject event.
++  system.GetDVDInterface().ClearInterrupt(DVD::DIInterruptType::CVRINT);
+ 
+   DVDReadDiscID(system, volume, 0x00000000);
+ 
