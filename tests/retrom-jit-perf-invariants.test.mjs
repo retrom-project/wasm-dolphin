@@ -304,6 +304,20 @@ test('Wii region-free WAD fallback and Wii JIT perf patches stay strictly generi
   assert.match(jitWiiPatch, /bool has_leaf_return = false;/);
   assert.match(jitWiiPatch, /if \(\(ppc_state\.feature_flags & FEATURE_FLAG_PERFMON\) != 0\) \[\[unlikely\]\]/);
 
+  // Waves 1b-5 generic JIT perf invariants: SIMD128 lfd/stfd/paired-psq, CTR/XER.SO locals,
+  // CFG/self-loop CR liveness & deferred/fused compare, byte-capped batching, 128-op self-loops,
+  // and self-loop hoisting unblocked under allow_interpret_fallback.
+  assert.match(jitWiiPatch, /constexpr u32 WASM_XER_SO_LOCAL =/);
+  assert.match(jitWiiPatch, /constexpr u32 WASM_CTR_LOCAL =/);
+  assert.match(jitWiiPatch, /constexpr u32 WASM_SIMD_SCRATCH_LOCAL =/);
+  assert.match(jitWiiPatch, /void EmitSimdBswap64\(/);
+  assert.match(jitWiiPatch, /void EmitSimdBswap32x2\(/);
+  assert.match(jitWiiPatch, /void EmitMaterializeDeferredCr\(/);
+  assert.match(jitWiiPatch, /bool fused_bool_cr = false;/);
+  assert.match(jitWiiPatch, /if \(write_npc \|\| ops\.size\(\) < 2 \|\| ops\.size\(\) > 128\)/);
+  assert.match(jitWiiPatch, /WASM_BATCH_MAX_FN_BYTES = 16384;/);
+  assert.match(jitWiiPatch, /bool loop_fp_state_hazard = !self_loop && allow_interpret_fallback;/);
+
   // Disc bridge read-ahead slab cache for synchronous worker preads.
   assert.match(discBridgeSrc, /SLAB_BYTES = 256 \* 1024/);
   assert.match(discBridgeSrc, /MAX_SLABS = 16/);
@@ -337,7 +351,7 @@ test('Wii region-free WAD fallback and Wii JIT perf patches stay strictly generi
 
   for (const gameId of [
     'GM8E01', 'GSAE01', 'PZLE01', 'GXXE01', 'GALE01', 'G4QE01',
-    'JADE', 'NAJ8', 'RMCP01', 'RMCE01', 'SF8P01', 'SF8E01', 'R3ME01', 'SB4E01', 'SMNE01'
+    'JADE', 'NAJ8', 'RMCP01', 'RMCE01', 'SF8P01', 'SF8E01', 'R3ME01', 'R3IJ01', 'SB4E01', 'SMNE01'
   ]) {
     assert.equal(wadPatch.includes(gameId), false, `0007 patch must not branch on game ID ${gameId}`);
     assert.equal(jitWiiPatch.includes(gameId), false, `0002 patch must not branch on game ID ${gameId}`);

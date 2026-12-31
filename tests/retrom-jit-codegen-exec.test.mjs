@@ -2244,3 +2244,716 @@ __attribute__((export_name("reset_fallback_calls"))) void reset_fallback_calls()
     }
   }
 );
+
+test(
+  "actual WASM JIT Wave 1-5 perf optimizations (SIMD128 lfd/stfd/psq, FP guard elision, CR liveness/defer/fusion, XER.SO/CTR locals, large self-loops) execute bit-identically in V8",
+  { skip: nativeSkip },
+  () => {
+    const src = readFileSync(ciSourcePath, "utf8").replaceAll("\r\n", "\n");
+    const disableBlock = between(
+      src,
+      "std::atomic<u32> s_dolphin_web_disable_mask{0};",
+      "u32 s_wasm_block_compile_count = 0;"
+    );
+    const emitterBody = between(
+      src,
+      "void EmitU32Leb(std::vector<u8>& bytes, u32 value)",
+      "std::vector<u8> BuildWasmCachedInterpreterBlockBody("
+    );
+    const blockBodyFn = between(
+      src,
+      "std::vector<u8> BuildWasmCachedInterpreterBlockBody(",
+      "\nint CompileWasmCachedInterpreterBlockForTest("
+    );
+
+    const driver = String.raw`
+#include <algorithm>
+#include <array>
+#include <atomic>
+#include <bit>
+#include <cmath>
+#include <cstddef>
+#include <cstdint>
+#include <cstdio>
+#include <cstring>
+#include <functional>
+#include <initializer_list>
+#include <limits>
+#include <optional>
+#include <span>
+#include <unordered_map>
+#include <utility>
+#include <vector>
+
+#include "Common/BitSet.h"
+#include "Common/CommonTypes.h"
+#include "Core/PowerPC/ConditionRegister.h"
+#include "Core/PowerPC/Gekko.h"
+
+#define DOLPHIN_WEB_STATIC_EXIT_LINKS 1
+#define DOLPHIN_WEB_STATIC_EXIT_LINK_STATS 0
+#define DOLPHIN_WASM_MEMORY_PAGES 16
+#define EM_ASM(...) ((void)0)
+
+namespace GPFifo {
+constexpr u32 GATHER_PIPE_PHYSICAL_ADDRESS = 0x0C008000;
+constexpr u32 GATHER_PIPE_SIZE = 32;
+constexpr u32 GATHER_PIPE_EXTRA_SIZE = GATHER_PIPE_SIZE * 16;
+struct Write8 {};
+}
+
+namespace PowerPC {
+struct PairedSingle {
+  u64 ps0 = 0;
+  u64 ps1 = 0;
+};
+}
+
+namespace CoreTiming {
+struct Globals {
+  s64 global_timer = 0;
+  int slice_length = 0;
+  u64 fake_TB_start_value = 0;
+  u64 fake_TB_start_ticks = 0;
+  float last_OC_factor_inverted = 0.0f;
+};
+}
+
+namespace SystemTimers {
+enum { TIMER_RATIO = 12 };
+}
+
+constexpr u64 FL_USE_FPU = (1ull << 18);
+constexpr u64 FL_LOADSTORE = (1ull << 19);
+constexpr u32 MSR_EE_MASK = 0x8000;
+constexpr u32 OS_INTERRUPT_DISABLE = 0;
+constexpr u32 OS_INTERRUPT_ENABLE = 1;
+constexpr u32 OS_INTERRUPT_RESTORE = 2;
+constexpr u32 OS_INTERRUPT_RESTORE_R3 = 3;
+
+struct GekkoOPInfo {
+  const char* opname = "op";
+  u64 flags = 0;
+  u32 num_cycles = 1;
+};
+
+namespace PPCAnalyst {
+struct CodeOp {
+  UGeckoInstruction inst{};
+  const GekkoOPInfo* opinfo = nullptr;
+  u32 address = 0;
+  BitSet32 regsIn;
+  BitSet32 regsOut;
+  BitSet32 fregsIn;
+  int fregOut = -1;
+  BitSet32 gprDiscardable;
+  bool canEndBlock = false;
+  bool skip = false;
+  bool branchIsIdleLoop = false;
+  u32 branchTo = 0xFFFFFFFFu;
+};
+}
+
+struct OsInterruptInlineTarget {
+  u32 mode = 0;
+  u32 cycles_primary = 5;
+  u32 cycles_secondary = 5;
+};
+
+static inline u64 SaturatingAddU64(u64 a, u64 b) {
+  return (std::numeric_limits<u64>::max() - a < b) ? std::numeric_limits<u64>::max() : (a + b);
+}
+
+static u32 s_wasm_regalloc_dead_store_skip_count = 0;
+static u32 s_wasm_block_reject_log_count = 0;
+static u32 s_wasm_block_emit_fail_count = 0;
+static std::unordered_map<u32, u32> s_wasm_emit_fail_key_counts;
+static std::unordered_map<u32, u32> s_wasm_emit_fail_sample_pcs;
+static u32 s_wasm_emit_state_load_u32_count = 0;
+static u32 s_wasm_emit_state_store_u32_count = 0;
+static u32 s_wasm_emit_state_load_f64_count = 0;
+static u32 s_wasm_emit_state_store_f64_count = 0;
+static u32 s_wasm_emit_state_load_i64_count = 0;
+static u32 s_wasm_emit_state_store_i64_count = 0;
+static u64 s_fmh_hoistable_groups = 0;
+static u64 s_fmh_covered_accesses = 0;
+static u64 s_fmh_total_dform_accesses = 0;
+static u64 s_fmh_xform_accesses = 0;
+static u64 s_fmh_blocks_with_hoist = 0;
+static u64 s_fmh_fire_groups = 0;
+static u64 s_fmh_fire_fast = 0;
+static u64 s_fmh_fire_slow = 0;
+
+static constexpr u32 MELEE_INPUT_STATUS_PC = 0x8037699c;
+static constexpr u32 MELEE_STATUS_FN_PC = 0x80339b4c;
+static constexpr u32 MELEE_SERVICE_POLL_PC = 0x800195d0;
+
+static inline u32 DecodeMtsprIndex(UGeckoInstruction inst) {
+  return ((inst.hex >> 16) & 0x1f) | (((inst.hex >> 11) & 0x1f) << 5);
+}
+static inline u32 DecodeMfsprIndex(UGeckoInstruction inst) {
+  return DecodeMtsprIndex(inst);
+}
+static inline bool IsDirectBranchLinkTo(UGeckoInstruction, u32, u32) { return false; }
+static inline std::optional<OsInterruptInlineTarget> GetDirectBranchOsInterruptTarget(
+    UGeckoInstruction, u32) {
+  return std::nullopt;
+}
+
+${disableBlock}
+${emitterBody}
+${blockBodyFn}
+
+static void DumpHex(const char* tag, const std::vector<u8>& mod) {
+  std::printf("%s:", tag);
+  for (u8 b : mod) std::printf("%02x", b);
+  std::printf("\n");
+}
+
+static WasmStateLayout MakeWiiLayout() {
+  WasmStateLayout l{};
+  l.gpr_offset = 0x0000;
+  l.ps_offset = 0x0100;
+  l.cr_offset = 0x0300;
+  l.npc_offset = 0x0344;
+  l.msr_offset = 0x0348;
+  l.fpscr_offset = 0x034c;
+  l.xer_ca_offset = 0x0350;
+  l.xer_stringctrl_offset = 0x0354;
+  l.xer_so_ov_offset = 0x0358;
+  l.exceptions_offset = 0x035c;
+  l.downcount_offset = 0x0360;
+  l.feature_flags_offset = 0x0364;
+  l.pagetable_update_pending_offset = 0x0368;
+  l.dcache_enabled_offset = 0x036c;
+  l.gather_pipe_ptr_offset = 0x0370;
+  l.gather_pipe_base_ptr_offset = 0x0374;
+  l.spr_offset = 0x0400;
+  l.ram_base = 0x10000;
+  l.ram_size_real = 0x10000;
+  l.exram_base = 0x20000;
+  l.exram_size_real = 0x10000;
+  l.l1_base = 0x30000;
+  l.l1_size = 0x4000;
+  l.dequantize_table_base = 0x2000;
+  l.quantize_table_base = 0x2100;
+  return l;
+}
+
+static GekkoOPInfo kIntOp{"int", 0, 1};
+static GekkoOPInfo kFpOp{"fp", FL_USE_FPU, 1};
+static GekkoOPInfo kFpLsOp{"fpls", FL_USE_FPU | FL_LOADSTORE, 1};
+
+static PPCAnalyst::CodeOp MakeOp(u32 hex, u32 addr, const GekkoOPInfo* info,
+                                 BitSet32 in = {}, BitSet32 out = {}, bool end = false) {
+  PPCAnalyst::CodeOp op{};
+  op.inst.hex = hex;
+  op.opinfo = info;
+  op.address = addr;
+  op.regsIn = in;
+  op.regsOut = out;
+  op.canEndBlock = end;
+  return op;
+}
+
+int main() {
+  // Enable ALL optimizations (including compact CR, FP guard elision, FP address reuse, SIMD128).
+  s_dolphin_web_disable_mask.store(0);
+  const WasmStateLayout layout = MakeWiiLayout();
+
+  // Export host s_crTable low-32 address and 16 u64 entries so JS maps it into linear memory @ 0x3000.
+  const u32 cr_table_u32 =
+      static_cast<u32>(reinterpret_cast<std::uintptr_t>(PowerPC::ConditionRegister::s_crTable.data()));
+  std::printf("CR_TABLE_ADDR:%08x\n", cr_table_u32);
+  std::printf("CR_TABLE_DATA:");
+  for (u64 entry : PowerPC::ConditionRegister::s_crTable)
+  {
+    for (int b = 0; b < 8; ++b)
+      std::printf("%02x", static_cast<unsigned>((entry >> (b * 8)) & 0xffu));
+  }
+  std::printf("\n");
+
+  // 1) SIMD128 lfd / stfd + paired psq_l / psq_st (both !s_fpr_rc.active single-op & s_fpr_rc.active multi-op,
+  //    plus ExtractWasmBlockInstructions(0x08) & ScanWasmBody(0xfd) template roundtrip).
+  {
+    const u32 lfd_f1_0_r3   = (50u << 26) | (1u << 21) | (3u << 16) | 0u;
+    const u32 stfd_f1_0_r4  = (54u << 26) | (1u << 21) | (4u << 16) | 0u;
+    const u32 psq_l_f2_0_r5 = (56u << 26) | (2u << 21) | (5u << 16) | 0u;  // W=0, I=0
+    const u32 psq_st_f2_0_r6 = (60u << 26) | (2u << 21) | (6u << 16) | 0u; // W=0, I=0
+    const u32 psq_lu_f3_8_r5 = (57u << 26) | (3u << 21) | (5u << 16) | 8u; // W=0, I=0, update
+    const u32 psq_stu_f3_8_r6 = (61u << 26) | (3u << 21) | (6u << 16) | 8u;
+
+    // 1a: Multi-FP block (s_fpr_rc.active == true -> uses 0x08 locals header & WASM_SIMD_SCRATCH_LOCAL)
+    std::vector<PPCAnalyst::CodeOp> multi_ops = {
+      MakeOp(lfd_f1_0_r3,     0x80010000u, &kFpLsOp, BitSet32{3}, {}),
+      MakeOp(stfd_f1_0_r4,    0x80010004u, &kFpLsOp, BitSet32{4}, {}),
+      MakeOp(psq_l_f2_0_r5,   0x80010008u, &kFpLsOp, BitSet32{5}, {}),
+      MakeOp(psq_st_f2_0_r6,  0x8001000cu, &kFpLsOp, BitSet32{6}, {}),
+      MakeOp(psq_lu_f3_8_r5,  0x80010010u, &kFpLsOp, BitSet32{5}, BitSet32{5}),
+      MakeOp(psq_stu_f3_8_r6, 0x80010014u, &kFpLsOp, BitSet32{6}, BitSet32{6}),
+    };
+    auto multi_mod = BuildWasmCachedInterpreterBlock(multi_ops, layout, 0x80010018u, true, false, false);
+    if (multi_mod.empty()) return 31;
+    // Verify ExtractWasmBlockInstructions accepts 0x08 header and ScanWasmBody accepts 0xfd SIMD128 ops.
+    std::vector<u8> extracted;
+    if (!ExtractWasmBlockInstructions(multi_mod, &extracted)) return 32;
+    std::vector<u8> single_extracted;
+    std::vector<PPCAnalyst::CodeOp> tmpl_ops = {
+      MakeOp(lfd_f1_0_r3, 0x80010000u, &kFpLsOp, BitSet32{3}, {}),
+      MakeOp(psq_l_f2_0_r5, 0x80010004u, &kFpLsOp, BitSet32{5}, {}),
+    };
+    auto tmpl_mod = BuildWasmCachedInterpreterBlock(tmpl_ops, layout, 0x80010008u, true, false, false);
+    if (tmpl_mod.empty() || !ExtractWasmBlockInstructions(tmpl_mod, &single_extracted)) return 32;
+    WasmBodyTemplate tmpl;
+    if (!ScanWasmBody(single_extracted, nullptr, &tmpl) || tmpl.count == 0) return 33;
+    DumpHex("SIMD_MULTI", multi_mod);
+
+    // 1b: Single-FP psq_l & psq_st (!s_fpr_rc.active -> uses v128.store / v128.load directly without v128 local)
+    std::vector<PPCAnalyst::CodeOp> single_ld = {
+      MakeOp(psq_l_f2_0_r5, 0x80010100u, &kFpLsOp, BitSet32{5}, {}),
+    };
+    std::vector<PPCAnalyst::CodeOp> single_st = {
+      MakeOp(psq_st_f2_0_r6, 0x80010104u, &kFpLsOp, BitSet32{6}, {}),
+    };
+    auto sld_mod = BuildWasmCachedInterpreterBlock(single_ld, layout, 0x80010108u, true, false, false);
+    auto sst_mod = BuildWasmCachedInterpreterBlock(single_st, layout, 0x80010108u, true, false, false);
+    if (sld_mod.empty() || sst_mod.empty()) return 34;
+    DumpHex("SIMD_SINGLE_PSQL", sld_mod);
+    DumpHex("SIMD_SINGLE_PSQST", sst_mod);
+  }
+
+  // 2) CFG block-0 fp_known_set dominance + MSR.FP=0 immediate trap flushing dirty GPR
+  {
+    WasmCfgRegionPlan cfg{};
+    cfg.has_cycle = false;
+    cfg.needs_dispatch_table = false;
+    cfg.perfmon_off = true;
+    WasmCfgBlock b0{};
+    b0.start_pc = 0x80011000u;
+    b0.term_kind = WasmCfgBlock::TermKind::Fallthrough;
+    b0.fall_idx = 1;
+    b0.fall_pc = 0x80011008u;
+    b0.cycles = 2;
+    // addi r3, r3, 42
+    b0.ops.push_back(MakeOp((14u << 26) | (3u << 21) | (3u << 16) | 42u, 0x80011000u, &kIntOp, BitSet32{3}, BitSet32{3}));
+    // ps_add f1, f1, f2
+    b0.ops.push_back(MakeOp((4u << 26) | (1u << 21) | (1u << 16) | (2u << 11) | (21u << 1), 0x80011004u, &kFpOp));
+
+    WasmCfgBlock b1{};
+    b1.start_pc = 0x80011008u;
+    b1.term_kind = WasmCfgBlock::TermKind::B;
+    b1.taken_idx = -1;
+    b1.taken_pc = 0x80011020u;
+    b1.cycles = 2;
+    // ps_mul f3, f1, f2 (SUBOP5=25, FC=2 -> bits 6..10)
+    b1.ops.push_back(MakeOp((4u << 26) | (3u << 21) | (1u << 16) | (2u << 6) | (25u << 1), 0x80011008u, &kFpOp));
+    b1.ops.push_back(MakeOp(0x48000014u, 0x8001100cu, &kIntOp, {}, {}, true));
+
+    cfg.blocks.push_back(std::move(b0));
+    cfg.blocks.push_back(std::move(b1));
+    auto mod_elided = BuildWasmCfgRegionModule(cfg, layout);
+    s_dolphin_web_disable_mask.store(DOLPHIN_WEB_DISABLE_WASM_FP_GUARD_ELISION);
+    auto mod_full = BuildWasmCfgRegionModule(cfg, layout);
+    s_dolphin_web_disable_mask.store(0);
+    if (mod_elided.empty() || mod_full.empty()) return 35;
+    if (mod_elided.size() >= mod_full.size()) return 36;  // elision must shrink emitted bytecode
+    DumpHex("FP_GUARD_ELIDE", mod_elided);
+  }
+
+  // 3) Wave 4B True Branch-Only Compare Fusion + Dead Compare/Rc=1 Skip + Intervening ALU preservation:
+  //    Diamond CFG:
+  //      b0: cmpwi cr0, r3, 99 (DEAD pure cmp -> skipped!)
+  //          add. r4, r3, r5   (DEAD Rc=1 CR0 -> ALU kept, CR0 skipped!)
+  //          cmpwi cr0, r4, 10 (FUSED branch-only compare into local 7!)
+  //          addi r6, r4, 1    (intervening non-CR op!)
+  //          blt b1 else b2    (both forward internal edges where cr0 is dead!)
+  //      b1: addi r7, r0, 111; cmpwi cr0, r6, 0; b exit(0x80012100)
+  //      b2: addi r7, r0, 222; cmpwi cr0, r6, 0; b exit(0x80012200)
+  {
+    WasmCfgRegionPlan cfg{};
+    cfg.has_cycle = false;
+    cfg.needs_dispatch_table = false;
+    cfg.perfmon_off = true;
+    WasmCfgBlock b0{};
+    b0.start_pc = 0x80012000u;
+    b0.term_kind = WasmCfgBlock::TermKind::Bc;
+    b0.taken_idx = 1;
+    b0.taken_pc = 0x80012020u;
+    b0.fall_idx = 2;
+    b0.fall_pc = 0x80012030u;
+    b0.cycles = 5;
+    // cmpwi cr0, r3, 99
+    b0.ops.push_back(MakeOp((11u << 26) | (3u << 16) | 99u, 0x80012000u, &kIntOp, BitSet32{3}, {}));
+    // add. r4, r3, r5: (31<<26)|(4<<21)|(3<<16)|(5<<11)|(266<<1)|1
+    b0.ops.push_back(MakeOp((31u << 26) | (4u << 21) | (3u << 16) | (5u << 11) | (266u << 1) | 1u,
+                            0x80012004u, &kIntOp, BitSet32{3, 5}, BitSet32{4}));
+    // cmpwi cr0, r4, 10
+    b0.ops.push_back(MakeOp((11u << 26) | (4u << 16) | 10u, 0x80012008u, &kIntOp, BitSet32{4}, {}));
+    // addi r6, r4, 1
+    b0.ops.push_back(MakeOp((14u << 26) | (6u << 21) | (4u << 16) | 1u, 0x8001200cu, &kIntOp, BitSet32{4}, BitSet32{6}));
+    // blt cr0, +0x10 (BO=12, BI=0 LT)
+    b0.ops.push_back(MakeOp((16u << 26) | (12u << 21) | (0u << 16) | 0x10u, 0x80012010u, &kIntOp, {}, {}, true));
+
+    WasmCfgBlock b1{};
+    b1.start_pc = 0x80012020u;
+    b1.term_kind = WasmCfgBlock::TermKind::B;
+    b1.taken_idx = -1;
+    b1.taken_pc = 0x80012100u;
+    b1.cycles = 3;
+    b1.ops.push_back(MakeOp((14u << 26) | (7u << 21) | (0u << 16) | 111u, 0x80012020u, &kIntOp, {}, BitSet32{7}));
+    b1.ops.push_back(MakeOp((11u << 26) | (6u << 16) | 0u, 0x80012024u, &kIntOp, BitSet32{6}, {}));
+    b1.ops.push_back(MakeOp(0x480000d8u, 0x80012028u, &kIntOp, {}, {}, true));
+
+    WasmCfgBlock b2{};
+    b2.start_pc = 0x80012030u;
+    b2.term_kind = WasmCfgBlock::TermKind::B;
+    b2.taken_idx = -1;
+    b2.taken_pc = 0x80012200u;
+    b2.cycles = 3;
+    b2.ops.push_back(MakeOp((14u << 26) | (7u << 21) | (0u << 16) | 222u, 0x80012030u, &kIntOp, {}, BitSet32{7}));
+    b2.ops.push_back(MakeOp((11u << 26) | (6u << 16) | 0u, 0x80012034u, &kIntOp, BitSet32{6}, {}));
+    b2.ops.push_back(MakeOp(0x480001c8u, 0x80012038u, &kIntOp, {}, {}, true));
+
+    cfg.blocks.push_back(std::move(b0));
+    cfg.blocks.push_back(std::move(b1));
+    cfg.blocks.push_back(std::move(b2));
+    auto mod = BuildWasmCfgRegionModule(cfg, layout);
+    if (mod.empty()) return 37;
+    DumpHex("CFG_FUSED_CMP", mod);
+  }
+
+  // 4) Self-loop deferred CR + WASM_XER_SO_LOCAL + downcount exit materialization (with allow_interpret_fallback=true!)
+  {
+    std::vector<PPCAnalyst::CodeOp> ops = {
+      // addi r3, r3, 1
+      MakeOp((14u << 26) | (3u << 21) | (3u << 16) | 1u, 0x80013000u, &kIntOp, BitSet32{3}, BitSet32{3}),
+      // cmpwi cr0, r3, 5
+      MakeOp((11u << 26) | (3u << 16) | 5u, 0x80013004u, &kIntOp, BitSet32{3}, {}),
+      // addi r4, r4, 10 (intervening non-CR op between cmpwi and blt!)
+      MakeOp((14u << 26) | (4u << 21) | (4u << 16) | 10u, 0x80013008u, &kIntOp, BitSet32{4}, BitSet32{4}),
+      // blt cr0, -12 (0x80013000): BO=12, BI=0, BD=-3 -> (16<<26)|(12<<21)|((-12)&0xfffc)
+      MakeOp((16u << 26) | (12u << 21) | (static_cast<u32>(-12) & 0xfffcu), 0x8001300cu, &kIntOp, {}, {}, true),
+    };
+    auto mod = BuildWasmCachedInterpreterBlock(ops, layout, 0x80013010u, false, true, false);
+    if (mod.empty()) return 38;
+    DumpHex("SELF_LOOP_DEFER_CR", mod);
+  }
+
+  // 5) Large (>36 ops: 44 ops!) pure self-loop with paired-single psq_l/ps_madd/psq_st + bdnz + allow_interpret_fallback=true
+  //    Verifies IsPureSelfLoopBlock >36 cap, WASM_CTR_LOCAL caching, and hoisted MSR/HID2/GQR0 locals.
+  {
+    std::vector<PPCAnalyst::CodeOp> ops;
+    u32 pc = 0x80014000u;
+    // 10 iterations of: psq_l f1, 0(r3); ps_add f1, f1, f2; psq_st f1, 0(r4); addi r3, r3, 8 (40 ops)
+    // + 3 nops (ori r0,r0,0) + bdnz 0x80014000 = 44 ops total (> old 36-op cap!)
+    for (u32 k = 0; k < 10; ++k) {
+      const u32 disp = (k * 8u) & 0xfffu;
+      ops.push_back(MakeOp((56u << 26) | (1u << 21) | (3u << 16) | disp, pc, &kFpLsOp, BitSet32{3}, {})); pc += 4;
+      ops.push_back(MakeOp((4u << 26) | (1u << 21) | (1u << 16) | (2u << 11) | (21u << 1), pc, &kFpOp)); pc += 4;
+      ops.push_back(MakeOp((60u << 26) | (1u << 21) | (4u << 16) | disp, pc, &kFpLsOp, BitSet32{4}, {})); pc += 4;
+      ops.push_back(MakeOp((24u << 26), pc, &kIntOp)); pc += 4; // nop
+    }
+    ops.push_back(MakeOp((14u << 26) | (3u << 21) | (3u << 16) | 80u, pc, &kIntOp, BitSet32{3}, BitSet32{3})); pc += 4;
+    ops.push_back(MakeOp((14u << 26) | (4u << 21) | (4u << 16) | 80u, pc, &kIntOp, BitSet32{4}, BitSet32{4})); pc += 4;
+    ops.push_back(MakeOp((24u << 26), pc, &kIntOp)); pc += 4;
+    // bdnz 0x80014000 (BO=16, BI=0, BD=(0x80014000 - pc))
+    const u32 rel = static_cast<u32>(0x80014000u - pc) & 0xfffcu;
+    ops.push_back(MakeOp((16u << 26) | (16u << 21) | rel, pc, &kIntOp, {}, {}, true));
+    if (!IsPureSelfLoopBlock(ops, false)) return 39;
+    auto mod = BuildWasmCachedInterpreterBlock(ops, layout, pc + 4, false, true, false);
+    if (mod.empty()) return 40;
+    DumpHex("LARGE_SELF_LOOP_PSQ", mod);
+  }
+
+  return 0;
+}
+`;
+
+    const stdout = compileAndRun("wave15_exec", driver, [
+      join(dolphinCoreDir, "Core/PowerPC/ConditionRegister.cpp"),
+    ]);
+    const parsed = {};
+    for (const line of stdout.trim().split("\n")) {
+      const idx = line.indexOf(":");
+      if (idx > 0) parsed[line.slice(0, idx)] = line.slice(idx + 1);
+    }
+
+    const crTableAddr = parseInt(parsed.CR_TABLE_ADDR, 16) >>> 0;
+    const crTableBytes = Buffer.from(parsed.CR_TABLE_DATA, "hex");
+    assert.equal(crTableBytes.length, 16 * 8, "16 s_crTable u64 entries");
+
+    function encodeUlebFixed(val, width) {
+      const out = new Uint8Array(width);
+      let v = val >>> 0;
+      for (let i = 0; i < width; i++) {
+        let b = v & 0x7f;
+        v >>>= 7;
+        if (i + 1 < width) b |= 0x80;
+        out[i] = b;
+      }
+      assert.equal(v, 0, "target offset fits in fixed LEB width");
+      return out;
+    }
+
+    function encodeUlebMin(val) {
+      const out = [];
+      let v = val >>> 0;
+      do {
+        let b = v & 0x7f;
+        v >>>= 7;
+        if (v) b |= 0x80;
+        out.push(b);
+      } while (v);
+      return Uint8Array.from(out);
+    }
+
+    // Rewrite embedded host s_crTable offset (0x29 0x03 <uleb(crTableAddr)>) to 0x3000 in linear memory.
+    const CR_TABLE_MEM = 0x3000;
+    function remapCrTable(hexStr) {
+      const buf = Uint8Array.from(Buffer.from(hexStr, "hex"));
+      const srcLeb = encodeUlebMin(crTableAddr);
+      assert.ok(srcLeb.length >= 2, "host s_crTable address must be >= 2 LEB bytes");
+      const dstLeb = encodeUlebFixed(CR_TABLE_MEM, srcLeb.length);
+      let replacements = 0;
+      for (let i = 0; i + 2 + srcLeb.length <= buf.length; i++) {
+        if (buf[i] === 0x29 && buf[i + 1] === 0x03) {
+          let match = true;
+          for (let j = 0; j < srcLeb.length; j++) {
+            if (buf[i + 2 + j] !== srcLeb[j]) { match = false; break; }
+          }
+          if (match) {
+            buf.set(dstLeb, i + 2);
+            replacements++;
+            i += 1 + srcLeb.length;
+          }
+        }
+      }
+      return { bytes: buf, crTableLoads: replacements };
+    }
+
+    const memory = new WebAssembly.Memory({ initial: 16, maximum: 16, shared: true });
+    const dv = new DataView(memory.buffer);
+    const u8 = new Uint8Array(memory.buffer);
+    u8.set(crTableBytes, CR_TABLE_MEM);
+    const crTableU64 = new BigUint64Array(crTableBytes.buffer, crTableBytes.byteOffset, 16);
+
+    const GPR = (r) => r * 4;
+    const PS = (f, lane) => 0x0100 + (f * 2 + lane) * 8;
+    const CR = (f) => 0x0300 + f * 8;
+    const NPC = 0x0344;
+    const MSR = 0x0348;
+    const XER_SO_OV = 0x0358;
+    const EXC = 0x035c;
+    const DC = 0x0360;
+    const SPR = (idx) => 0x0400 + idx * 4;
+    const RAM = 0x10000;
+    const EXRAM = 0x20000;
+
+    // --- 1. SIMD128 lfd/stfd (sNaN/qNaN/-0/subnormal bit-exact) + paired psq_l/st/lu/stu on MEM1 & MEM2 ---
+    {
+      const fnMulti = makeTestInstance(Buffer.from(parsed.SIMD_MULTI, "hex"), memory);
+      const fnSingleLd = makeTestInstance(Buffer.from(parsed.SIMD_SINGLE_PSQL, "hex"), memory);
+      const fnSingleSt = makeTestInstance(Buffer.from(parsed.SIMD_SINGLE_PSQST, "hex"), memory);
+
+      // Test both MEM1 (0x8000xxxx) and Wii MEM2 (0x9000xxxx)
+      for (const [baseAddr, hostBase] of [[0x80000400, RAM + 0x400], [0x90000400, EXRAM + 0x400]]) {
+        for (const bits of [
+          0x7ff0000000000001n, // signaling NaN (must NOT be quieted!)
+          0x7ff8000012345678n, // quiet NaN with payload
+          0x8000000000000000n, // -0.0
+          0x0000000000000001n, // smallest subnormal
+          0xc00921fb54442d18n, // -pi
+        ]) {
+          u8.fill(0, 0, 0x1500);
+          dv.setUint32(MSR, 0x00002000, true);
+          dv.setUint32(SPR(920), 0x80000000, true); // HID2.LSQE = 1
+          dv.setUint32(SPR(912), 0, true);          // GQR0 = float
+          dv.setUint32(GPR(3), baseAddr, true);
+          dv.setUint32(GPR(4), baseAddr + 0x20, true);
+          dv.setUint32(GPR(5), baseAddr + 0x40, true);
+          dv.setUint32(GPR(6), baseAddr + 0x60, true);
+          dv.setBigUint64(hostBase, bits, false);
+          dv.setFloat32(hostBase + 0x40, -13.25, false);
+          dv.setFloat32(hostBase + 0x44, 42.5, false);
+          dv.setFloat32(hostBase + 0x48, 0.125, false);
+          dv.setFloat32(hostBase + 0x4c, -0.5, false);
+          assert.equal(fnMulti(0), 0);
+          assert.equal(dv.getBigUint64(PS(1, 0), true), bits, `SIMD lfd bit-exact @ ${baseAddr.toString(16)}`);
+          assert.equal(dv.getBigUint64(hostBase + 0x20, false), bits, `SIMD stfd bit-exact @ ${baseAddr.toString(16)}`);
+          assert.equal(dv.getFloat64(PS(2, 0), true), -13.25);
+          assert.equal(dv.getFloat64(PS(2, 1), true), 42.5);
+          assert.equal(dv.getFloat32(hostBase + 0x60, false), -13.25);
+          assert.equal(dv.getFloat32(hostBase + 0x64, false), 42.5);
+          assert.equal(dv.getFloat64(PS(3, 0), true), 0.125);
+          assert.equal(dv.getFloat64(PS(3, 1), true), -0.5);
+          assert.equal(dv.getFloat32(hostBase + 0x68, false), 0.125);
+          assert.equal(dv.getFloat32(hostBase + 0x6c, false), -0.5);
+          assert.equal(dv.getUint32(GPR(5), true), baseAddr + 0x48, "psq_lu RA updated");
+          assert.equal(dv.getUint32(GPR(6), true), baseAddr + 0x68, "psq_stu RA updated");
+        }
+
+        // Single-op (!s_fpr_rc.active) v128.store / v128.load path
+        u8.fill(0, 0, 0x1500);
+        dv.setUint32(MSR, 0x00002000, true);
+        dv.setUint32(SPR(920), 0x80000000, true);
+        dv.setUint32(SPR(912), 0, true);
+        dv.setUint32(GPR(5), baseAddr + 0x80, true);
+        dv.setUint32(GPR(6), baseAddr + 0x90, true);
+        dv.setFloat32(hostBase + 0x80, 9.75, false);
+        dv.setFloat32(hostBase + 0x84, -3.5, false);
+        assert.equal(fnSingleLd(0), 0);
+        assert.equal(dv.getFloat64(PS(2, 0), true), 9.75);
+        assert.equal(dv.getFloat64(PS(2, 1), true), -3.5);
+        assert.equal(fnSingleSt(0), 0);
+        assert.equal(dv.getFloat32(hostBase + 0x90, false), 9.75);
+        assert.equal(dv.getFloat32(hostBase + 0x94, false), -3.5);
+      }
+    }
+
+    // --- 2. Dead FP guard elision + MSR.FP=0 trap flushing dirty GPR ---
+    {
+      let fpTrapPc = 0;
+      let fpTrapR3 = 0;
+      const fn = makeTestInstance(Buffer.from(parsed.FP_GUARD_ELIDE, "hex"), memory, {
+        fp: (state, instHex, pc) => {
+          fpTrapPc = pc >>> 0;
+          fpTrapR3 = dv.getUint32(state + GPR(3), true);
+          return 1; // halt on FP-unavailable
+        },
+      });
+      // MSR.FP=1: both blocks run without trapping
+      u8.fill(0, 0, 0x1500);
+      dv.setUint32(MSR, 0x00002000, true);
+      dv.setUint32(GPR(3), 10, true);
+      dv.setFloat64(PS(1, 0), 2.0, true);
+      dv.setFloat64(PS(1, 1), 3.0, true);
+      dv.setFloat64(PS(2, 0), 4.0, true);
+      dv.setFloat64(PS(2, 1), 5.0, true);
+      dv.setInt32(DC, 50, true);
+      assert.equal(fn(0), 0);
+      assert.equal(dv.getUint32(GPR(3), true), 52);
+      assert.equal(dv.getFloat64(PS(1, 0), true), 6.0);
+      assert.equal(dv.getFloat64(PS(3, 0), true), 24.0);
+      assert.equal(dv.getFloat64(PS(3, 1), true), 40.0);
+
+      // MSR.FP=0: traps at block 0 ps_add (0x80011004) with dirty r3=52 flushed BEFORE trap!
+      u8.fill(0, 0, 0x1500);
+      dv.setUint32(MSR, 0, true);
+      dv.setUint32(GPR(3), 10, true);
+      dv.setFloat64(PS(3, 0), 99.0, true);
+      dv.setInt32(DC, 50, true);
+      assert.equal(fn(0), 1, "MSR.FP=0 must halt block");
+      assert.equal(fpTrapPc, 0x80011004, "trap PC must be first FPU instruction");
+      assert.equal(fpTrapR3, 52, "dirty GPR r3 must flush before FPU trap");
+      assert.equal(dv.getFloat64(PS(3, 0), true), 99.0, "dominated block 1 must not execute after trap");
+    }
+
+    // --- 3. Wave 4B True Branch-Only Compare Fusion + Dead Compare/Rc=1 Skip ---
+    {
+      const { bytes, crTableLoads } = remapCrTable(parsed.CFG_FUSED_CMP);
+      // Only b1 and b2 materialize cr0 before exit -> exactly 2 s_crTable loads (0 in b0: dead cmp, dead add., AND fused cmp!).
+      assert.equal(crTableLoads, 2, `expected 2 s_crTable loads (b1/b2 only, 0 in b0), got ${crTableLoads}`);
+      const fn = makeTestInstance(bytes, memory);
+      for (const [r3, r5, expectLt] of [
+        [3, 6, true],          // 9 < 10
+        [4, 6, false],         // 10 !< 10
+        [5, 6, false],         // 11 !< 10
+        [0x80000000, 0, true], // signed INT_MIN < 10
+        [0x7fffffff, 0, false],// signed INT_MAX !< 10
+        [0xffffffff, 0, true], // signed -1 < 10
+      ]) {
+        u8.fill(0, 0, 0x1500);
+        dv.setUint32(GPR(3), r3 >>> 0, true);
+        dv.setUint32(GPR(5), r5 >>> 0, true);
+        dv.setInt32(DC, 100, true);
+        assert.equal(fn(0), 0);
+        const sum = (r3 + r5) | 0;
+        assert.equal(dv.getInt32(GPR(4), true), sum, "add. ALU result kept despite dead CR0 skip");
+        assert.equal(dv.getInt32(GPR(6), true), (sum + 1) | 0, "intervening addi preserved");
+        assert.equal(dv.getUint32(GPR(7), true), expectLt ? 111 : 222);
+        assert.equal(dv.getUint32(NPC, true), expectLt ? 0x80012100 : 0x80012200);
+      }
+    }
+
+    // --- 4. Self-loop deferred CR + WASM_XER_SO_LOCAL + downcount exit materialization ---
+    {
+      const { bytes, crTableLoads } = remapCrTable(parsed.SELF_LOOP_DEFER_CR);
+      // 2 cold exit materializations (back-edge downcount exit + fallthrough exit), 0 inside hot loop body!
+      assert.equal(crTableLoads, 2, `expected 2 exit-only s_crTable loads, got ${crTableLoads}`);
+      const fn = makeTestInstance(bytes, memory);
+      for (const xerSo of [0, 2]) {
+        // 4a: Normal completion (5 iterations: r3=0..5, exits fallthrough with CR_EQ | SO)
+        u8.fill(0, 0, 0x1500);
+        dv.setUint8(XER_SO_OV, xerSo);
+        dv.setUint32(GPR(3), 0, true);
+        dv.setUint32(GPR(4), 0, true);
+        dv.setInt32(DC, 100, true);
+        assert.equal(fn(0), 0);
+        assert.equal(dv.getUint32(GPR(3), true), 5);
+        assert.equal(dv.getUint32(GPR(4), true), 50);
+        assert.equal(dv.getUint32(NPC, true), 0x80013010);
+        const eqIdx = 2 | (xerSo ? 1 : 0); // CR_EQ=2, CR_SO=1
+        assert.equal(dv.getBigUint64(CR(0), true), crTableU64[eqIdx], `normal exit CR0 xerSo=${xerSo}`);
+
+        // 4b: Early downcount exit after 1 iteration (r3=1 < 5 -> back-edge exit with CR_LT | SO)
+        u8.fill(0, 0, 0x1500);
+        dv.setUint8(XER_SO_OV, xerSo);
+        dv.setUint32(GPR(3), 0, true);
+        dv.setUint32(GPR(4), 0, true);
+        dv.setInt32(DC, 4, true); // 1 iteration consumes 4 cycles -> dc=0 -> exits loop!
+        assert.equal(fn(0), 0);
+        assert.equal(dv.getUint32(GPR(3), true), 1);
+        assert.equal(dv.getUint32(GPR(4), true), 10);
+        assert.equal(dv.getUint32(NPC, true), 0x80013000);
+        const ltIdx = 8 | (xerSo ? 1 : 0); // CR_LT=8, CR_SO=1
+        assert.equal(dv.getBigUint64(CR(0), true), crTableU64[ltIdx], `downcount exit CR0 xerSo=${xerSo}`);
+      }
+    }
+
+    // --- 5. Large 44-op (>36) pure self-loop with paired-single + bdnz + allow_interpret_fallback=true ---
+    {
+      const bytes = Buffer.from(parsed.LARGE_SELF_LOOP_PSQ, "hex");
+      // Verify MSR (offset=0x0348 -> LEB 0xc8 0x06) is loaded ONLY ONCE (hoisted before the loop, not inside!).
+      let msrLoads = 0;
+      for (let i = 0; i + 4 <= bytes.length; i++) {
+        if (bytes[i] === 0x28 && bytes[i + 1] === 0x02 && bytes[i + 2] === 0xc8 && bytes[i + 3] === 0x06) {
+          msrLoads++;
+        }
+      }
+      assert.equal(msrLoads, 1, `expected MSR loaded once before 44-op self-loop, got ${msrLoads}`);
+
+      const fn = makeTestInstance(bytes, memory);
+      u8.fill(0, 0, 0x1500);
+      dv.setUint32(MSR, 0x00002000, true);
+      dv.setUint32(SPR(920), 0x80000000, true);
+      dv.setUint32(SPR(912), 0, true);
+      dv.setUint32(SPR(9), 3, true); // SPR_CTR = 3 iterations (30 paired floats = 60 floats!)
+      dv.setUint32(GPR(3), 0x80001000, true);
+      dv.setUint32(GPR(4), 0x80002000, true);
+      dv.setFloat64(PS(2, 0), 10.0, true);
+      dv.setFloat64(PS(2, 1), 100.0, true);
+      dv.setInt32(DC, 10000, true);
+      for (let i = 0; i < 30; i++) {
+        dv.setFloat32(RAM + 0x1000 + i * 8, i * 1.5, false);
+        dv.setFloat32(RAM + 0x1000 + i * 8 + 4, -i * 0.5, false);
+      }
+      assert.equal(fn(0), 0);
+      assert.equal(dv.getUint32(SPR(9), true), 0, "WASM_CTR_LOCAL flushed final CTR=0");
+      assert.equal(dv.getUint32(GPR(3), true), 0x80001000 + 240);
+      assert.equal(dv.getUint32(GPR(4), true), 0x80002000 + 240);
+      for (let i = 0; i < 30; i++) {
+        assert.equal(dv.getFloat32(RAM + 0x2000 + i * 8, false), i * 1.5 + 10.0);
+        assert.equal(dv.getFloat32(RAM + 0x2000 + i * 8 + 4, false), -i * 0.5 + 100.0);
+      }
+
+      // Early downcount exit after 1 iteration: CTR must flush as 2!
+      dv.setUint32(SPR(9), 3, true);
+      dv.setUint32(GPR(3), 0x80001000, true);
+      dv.setUint32(GPR(4), 0x80002000, true);
+      dv.setInt32(DC, 44, true); // exact 1 iteration (44 cycles) -> dc=0 -> exits!
+      assert.equal(fn(0), 0);
+      assert.equal(dv.getUint32(SPR(9), true), 2, "WASM_CTR_LOCAL flushed CTR=2 on early downcount exit");
+      assert.equal(dv.getUint32(NPC, true), 0x80014000, "early exit loops back to 0x80014000");
+    }
+  }
+);
