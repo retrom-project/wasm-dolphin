@@ -57,6 +57,7 @@ function harness() {
     wgpuConsumerStateCacheEnabled: false,
     webGpuExecStats: { setPipe: 0, missPipe: 0, setBg: 0, missBg: 0 },
     frameCapPush() {}, frameCapActive: () => false, WGPU_DYN_OFF_SCRATCH: new Uint32Array(4),
+    WGPU_PIPELINE_PENDING: Symbol("wgpu-pipeline-pending"),
     WGPU_CMD_OP_SET_PIPELINE: 11, WGPU_CMD_OP_SET_BIND_GROUP: 12,
     pass: {
       setPipeline(pipeline) { events.push(["pipeline", pipeline]); },
