@@ -298,8 +298,10 @@ test('Wii region-free WAD fallback and Wii JIT perf patches stay strictly generi
   assert.match(jitWiiPatch, /case 284:\s*\/\/ eqvx/);
   assert.match(jitWiiPatch, /case 412:\s*\/\/ orcx/);
   assert.match(jitWiiPatch, /SUPER_HOT_TABLE_SIZE = 32768;/);
-  assert.match(jitWiiPatch, /SUPER_HOT_PROMOTE_CAP = 8192;/);
-  assert.match(jitWiiPatch, /if \(features & FEATURE_FLAG_PERFMON\) \[\[unlikely\]\]/);
+  assert.match(jitWiiPatch, /SUPER_HOT_PROMOTE_CAP = 12288;/);
+  assert.match(jitWiiPatch, /struct L1DispatchCache/);
+  assert.match(jitWiiPatch, /s_super_sample_cd = 61u;/);
+  assert.match(jitWiiPatch, /if \(\(ppc_state\.feature_flags & FEATURE_FLAG_PERFMON\) != 0\) \[\[unlikely\]\]/);
 
   // Disc bridge read-ahead slab cache for synchronous worker preads.
   assert.match(discBridgeSrc, /SLAB_BYTES = 256 \* 1024/);

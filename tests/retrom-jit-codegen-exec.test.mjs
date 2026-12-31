@@ -600,6 +600,28 @@ int main() {
     DumpHex("WII_INT_BSWAP_LOGICAL", mod);
   }
 
+  // 9) Single-base-address stmw/lmw on Wii MEM2 (OPCD 47 / 46)
+  {
+    WasmStateLayout wii_layout = layout;
+    wii_layout.exram_base = 0x20000u;
+    wii_layout.exram_size_real = 0x10000u;
+    // stmw r28, 0x10(r3)  -> (47<<26)|(28<<21)|(3<<16)|0x10
+    const u32 stmw_r28 = (47u << 26) | (28u << 21) | (3u << 16) | 0x10u;
+    // lmw  r28, 0x10(r4)  -> (46<<26)|(28<<21)|(4<<16)|0x10
+    const u32 lmw_r28  = (46u << 26) | (28u << 21) | (4u << 16) | 0x10u;
+    std::vector<PPCAnalyst::CodeOp> st_ops = {
+      MakeOp(stmw_r28, 0x80009000u, &kLsOp, BitSet32{3}, {}),
+    };
+    std::vector<PPCAnalyst::CodeOp> ld_ops = {
+      MakeOp(lmw_r28, 0x80009004u, &kLsOp, BitSet32{4}, {}),
+    };
+    auto st_mod = BuildWasmCachedInterpreterBlock(st_ops, wii_layout, 0x80009004u, true, false, false);
+    auto ld_mod = BuildWasmCachedInterpreterBlock(ld_ops, wii_layout, 0x80009008u, true, false, false);
+    if (st_mod.empty() || ld_mod.empty()) return 20;
+    DumpHex("WII_MEM2_STMW", st_mod);
+    DumpHex("WII_MEM2_LMW", ld_mod);
+  }
+
   return 0;
 }
 `;
@@ -871,6 +893,41 @@ int main() {
       assert.equal(u8[EXRAM + 0x315], 0x34, "stwbrx byte 1");
       assert.equal(u8[EXRAM + 0x316], 0x56, "stwbrx byte 2");
       assert.equal(u8[EXRAM + 0x317], 0x78, "stwbrx byte 3");
+    }
+
+    // --- 9. Verify hoisted-address stmw & lmw on Wii MEM2 ---
+    {
+      const EXRAM = 0x20000;
+      u8.fill(0, 0, 0x1500);
+      u8.fill(0, EXRAM + 0x400, EXRAM + 0x440);
+      let sysCalls = 0;
+      const stFn = makeTestInstance(modules.WII_MEM2_STMW, memory, {
+        system: () => { sysCalls++; return 0; },
+      });
+      const ldFn = makeTestInstance(modules.WII_MEM2_LMW, memory, {
+        system: () => { sysCalls++; return 0; },
+      });
+      dv.setUint32(GPR(3), 0x90000400, true);
+      dv.setUint32(GPR(28), 0x11223344, true);
+      dv.setUint32(GPR(29), 0x55667788, true);
+      dv.setUint32(GPR(30), 0x99aabbcc, true);
+      dv.setUint32(GPR(31), 0xddeeff00, true);
+      assert.equal(stFn(0), 0);
+      assert.equal(sysCalls, 0, "Wii MEM2 stmw must not call system import");
+      // Verify big-endian bytes written at EXRAM + 0x410..0x41f
+      assert.equal(dv.getUint32(EXRAM + 0x410, false), 0x11223344);
+      assert.equal(dv.getUint32(EXRAM + 0x414, false), 0x55667788);
+      assert.equal(dv.getUint32(EXRAM + 0x418, false), 0x99aabbcc);
+      assert.equal(dv.getUint32(EXRAM + 0x41c, false), 0xddeeff00);
+      // Clear r28..r31 and reload via lmw from 0x90000400 + 0x10
+      for (let r = 28; r <= 31; r++) dv.setUint32(GPR(r), 0, true);
+      dv.setUint32(GPR(4), 0x90000400, true);
+      assert.equal(ldFn(0), 0);
+      assert.equal(sysCalls, 0, "Wii MEM2 lmw must not call system import");
+      assert.equal(dv.getUint32(GPR(28), true), 0x11223344);
+      assert.equal(dv.getUint32(GPR(29), true), 0x55667788);
+      assert.equal(dv.getUint32(GPR(30), true), 0x99aabbcc);
+      assert.equal(dv.getUint32(GPR(31), true), 0xddeeff00);
     }
   }
 );
