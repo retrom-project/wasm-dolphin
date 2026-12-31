@@ -66,7 +66,9 @@ test('retrom PPC WASM JIT perf overlay preserves safety invariants and stays str
     patch,
     /if \(layout\.fast_chain_budget_addr != 0\)[\s\S]*?0x80000000u[\s\S]*?layout\.fast_chain_budget_addr/
   );
+  assert.match(patch, /const bool block_chain_safe = internal_downcount_amount != 0 && !has_chain_hazard;/);
   assert.match(patch, /if \(!block_chain_safe\)\s*\n\+\s*body\.push_back\(0x0f\);/);
+  assert.match(patch, /if \(!is_cyclic_loop && fast_chain_enabled && fuse_end_block_pre &&/);
   assert.match(
     patch,
     /DolphinWeb_CachedInterpreterFastOsInterruptCall\([\s\S]*?\{\s*\n\+\s*CancelWasmFastChainBudget\(\);/

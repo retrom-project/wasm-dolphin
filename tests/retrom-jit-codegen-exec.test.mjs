@@ -3137,6 +3137,33 @@ int main() {
         tmpl_mtmsr.code.back() != 0x0f)
       return 72;
 
+    // 12b-extra: Partial/non-internal-dc blocks (internal_downcount_amount == 0) and non-MSR
+    // hazard ops (dcbf, non-simple mtspr HID0) must ALSO fail ends_with_ret0 and omit env.tbl.
+    auto mod_partial_nc = BuildWasmCachedInterpreterBlock(norm_ops, fc_layout, 0x80032008u, false, false, false, 0);
+    const u32 inst_dcbf = (31u << 26) | (3u << 16) | (4u << 11) | (86u << 1);
+    const u32 inst_mtspr_hid0 = (31u << 26) | (3u << 21) | ((1008u & 31u) << 16) | (((1008u >> 5) & 31u) << 11) | (467u << 1);
+    std::vector<PPCAnalyst::CodeOp> dcbf_ops = {
+      MakeOp(inst_dcbf, 0x80032100u, &kIntOp, BitSet32{3, 4}, {}, false),
+      MakeOp((18u << 26) | (0x10u & 0x03fffffcu), 0x80032104u, &kIntOp, {}, {}, true),
+    };
+    std::vector<PPCAnalyst::CodeOp> mtspr_hid0_ops = {
+      MakeOp(inst_mtspr_hid0, 0x80032200u, &kIntOp, BitSet32{3}, {}, true),
+    };
+    auto mod_dcbf_fc = BuildWasmCachedInterpreterBlock(dcbf_ops, fc_layout, 0x80032108u, false, false, false, 2);
+    auto mod_mtspr_hid0_fc = BuildWasmCachedInterpreterBlock(mtspr_hid0_ops, fc_layout, 0x80032204u, false, false, false, 2);
+    if (mod_partial_nc.empty() || mod_dcbf_fc.empty() || mod_mtspr_hid0_fc.empty()) return 78;
+    std::vector<u8> ext_partial_nc, ext_dcbf_fc, ext_mtspr_hid0_fc;
+    if (!ExtractWasmBlockInstructions(mod_partial_nc, &ext_partial_nc) ||
+        !ExtractWasmBlockInstructions(mod_dcbf_fc, &ext_dcbf_fc) ||
+        !ExtractWasmBlockInstructions(mod_mtspr_hid0_fc, &ext_mtspr_hid0_fc))
+      return 79;
+    if (ends_with_ret0(ext_partial_nc) || ext_partial_nc.back() != 0x0f) return 80;
+    if (ends_with_ret0(ext_dcbf_fc) || ext_dcbf_fc.back() != 0x0f) return 81;
+    if (ends_with_ret0(ext_mtspr_hid0_fc) || ext_mtspr_hid0_fc.back() != 0x0f) return 82;
+    DumpHex("FC_HAZARD_PARTIAL_NODC", mod_partial_nc);
+    DumpHex("FC_HAZARD_DCBF", mod_dcbf_fc);
+    DumpHex("FC_HAZARD_MTSPR_HID0", mod_mtspr_hid0_fc);
+
     // 12c: Acyclic CFG regions with ExitBranch = mtmsr / rfi (extracted for batching)
     auto make_cfg_exit_hazard = [&](u32 term_hex, u32 b0_pc, u32 b1_pc, bool has_cycle,
                                     const WasmStateLayout& use_layout) -> std::vector<u8> {
@@ -3170,16 +3197,20 @@ int main() {
     auto mod_cfg_mtmsr = make_cfg_exit_hazard(inst_mtmsr_r3, 0x80033000u, 0x80033010u, false, layout);
     auto mod_cfg_rfi = make_cfg_exit_hazard(inst_rfi, 0x80034000u, 0x80034010u, false, layout);
     auto mod_cyc_cfg_mtmsr = make_cfg_exit_hazard(inst_mtmsr_r3, 0x80035000u, 0x80035010u, true, fc_layout);
-    if (mod_cfg_mtmsr.empty() || mod_cfg_rfi.empty() || mod_cyc_cfg_mtmsr.empty()) return 73;
-    std::vector<u8> ext_cfg_mtmsr, ext_cfg_rfi, ext_cyc_cfg_mtmsr;
+    auto mod_cyc_cfg_rfi = make_cfg_exit_hazard(inst_rfi, 0x80036000u, 0x80036010u, true, fc_layout);
+    if (mod_cfg_mtmsr.empty() || mod_cfg_rfi.empty() || mod_cyc_cfg_mtmsr.empty() || mod_cyc_cfg_rfi.empty()) return 73;
+    std::vector<u8> ext_cfg_mtmsr, ext_cfg_rfi, ext_cyc_cfg_mtmsr, ext_cyc_cfg_rfi;
     if (!ExtractWasmBlockInstructions(mod_cfg_mtmsr, &ext_cfg_mtmsr) ||
         !ExtractWasmBlockInstructions(mod_cfg_rfi, &ext_cfg_rfi) ||
-        !ExtractWasmBlockInstructions(mod_cyc_cfg_mtmsr, &ext_cyc_cfg_mtmsr))
+        !ExtractWasmBlockInstructions(mod_cyc_cfg_mtmsr, &ext_cyc_cfg_mtmsr) ||
+        !ExtractWasmBlockInstructions(mod_cyc_cfg_rfi, &ext_cyc_cfg_rfi))
       return 74;
     if (ends_with_ret0(ext_cfg_mtmsr) || ext_cfg_mtmsr.back() != 0x0f) return 75;
     if (ends_with_ret0(ext_cfg_rfi) || ext_cfg_rfi.back() != 0x0f) return 76;
     if (ends_with_ret0(ext_cyc_cfg_mtmsr) || ext_cyc_cfg_mtmsr.back() != 0x0f) return 77;
+    if (ends_with_ret0(ext_cyc_cfg_rfi) || ext_cyc_cfg_rfi.back() != 0x0f) return 83;
     DumpHex("FC_HAZARD_CYCLIC_CFG_MTMSR", mod_cyc_cfg_mtmsr);
+    DumpHex("FC_HAZARD_CYCLIC_CFG_RFI", mod_cyc_cfg_rfi);
 
     // 12d: Assemble a mixed br_table batch function mirroring MaybeBuildWasmBatch:
     //   slot 0: normal block (b 0x80030000 -> chains via EmitFastChainTailCall!)
@@ -3188,51 +3219,105 @@ int main() {
     //   slot 3: acyclic CFG ExitBranch mtmsr (must return 0 directly)
     //   slot 4: acyclic CFG ExitBranch rfi (must return 0 directly)
     const std::vector<std::vector<u8>> batch_cases = {
-      ext_norm, ext_mtmsr_nc, ext_rfi_nc, ext_cfg_mtmsr, ext_cfg_rfi,
+      ext_norm, ext_mtmsr_nc, ext_rfi_nc, ext_cfg_mtmsr, ext_cfg_rfi, ext_partial_nc,
     };
-    const u32 bsize = static_cast<u32>(batch_cases.size());
-    std::vector<u8> batch_body = {
-      0x08, 0x03, 0x7f, 0x02, 0x7e, 0x01, 0x7c, 0x01, 0x7f, 0x20, 0x7f,
-      static_cast<u8>(0x05 + WASM_FP_STATE_SLOTS), 0x7f, 0x21, 0x7b, 0x01, 0x7c,
-    };
-    batch_body.insert(batch_body.end(), {0x02, 0x40});  // block $chain_exit
-    for (u32 i = 0; i < bsize; ++i)
-      batch_body.insert(batch_body.end(), {0x02, 0x40});
-    EmitLocalGet(batch_body, 0);  // slot selector passed in arg
-    EmitI32Const(batch_body, 0);  // state_ptr = 0 in linear memory
-    EmitLocalSet(batch_body, 0);
-    batch_body.push_back(0x0e);  // br_table
-    EmitU32Leb(batch_body, bsize - 1);
-    for (u32 i = 0; i + 1 < bsize; ++i)
-      EmitU32Leb(batch_body, i);
-    EmitU32Leb(batch_body, bsize - 1);
-    for (u32 idx = 0; idx < bsize; ++idx)
-    {
-      batch_body.push_back(0x0b);
-      const auto& code = batch_cases[idx];
-      if (ends_with_ret0(code))
+    auto build_batch_mod = [&](const std::vector<std::vector<u8>>& cases, bool has_templated) -> std::vector<u8> {
+      const u32 bsize = static_cast<u32>(cases.size());
+      const bool has_chain_exit = std::any_of(cases.begin(), cases.end(),
+                                              [&](const std::vector<u8>& c) { return ends_with_ret0(c); });
+      std::vector<u8> b = {
+        0x08, 0x03, 0x7f, 0x02, 0x7e, 0x01, 0x7c, 0x01, 0x7f, 0x20, 0x7f,
+        static_cast<u8>(0x05 + WASM_FP_STATE_SLOTS), 0x7f, 0x21, 0x7b, 0x01, 0x7c,
+      };
+      if (bsize == 1)
       {
-        batch_body.insert(batch_body.end(), code.begin(), code.end() - 2);
-        if (idx + 1 < bsize)
+        if (has_templated)
         {
-          batch_body.push_back(0x0c);  // br $chain_exit
-          EmitU32Leb(batch_body, bsize - 1 - idx);
+          EmitLocalGet(b, 0);
+          EmitI32Const(b, ~63u);
+          b.push_back(0x71);
+          EmitLocalSet(b, WasmBodyTemplate::LOCAL);
+        }
+        EmitI32Const(b, 0);
+        EmitLocalSet(b, 0);
+        const auto& code = cases[0];
+        if (has_chain_exit)
+        {
+          b.insert(b.end(), code.begin(), code.end() - 2);
+          EmitFastChainTailCall(b, fc_layout.pc_offset, fc_layout.npc_offset,
+                                fc_layout.downcount_offset, fc_layout.fast_chain_slots_addr,
+                                fc_layout.fast_chain_budget_addr);
+          EmitI32Const(b, 0);
+        }
+        else
+        {
+          b.insert(b.end(), code.begin(), code.end());
+        }
+        b.push_back(0x0b);
+        return WrapWasmBlockModule(b, has_chain_exit);
+      }
+      if (has_chain_exit)
+        b.insert(b.end(), {0x02, 0x40});  // block $chain_exit
+      for (u32 i = 0; i < bsize; ++i)
+        b.insert(b.end(), {0x02, 0x40});
+      EmitLocalGet(b, 0);  // slot selector (or row|slot) passed in arg
+      if (has_templated)
+      {
+        EmitI32Const(b, ~63u);
+        b.push_back(0x71);
+        EmitLocalSet(b, WasmBodyTemplate::LOCAL);
+        EmitLocalGet(b, 0);
+        EmitI32Const(b, 63);
+        b.push_back(0x71);
+      }
+      EmitI32Const(b, 0);  // state_ptr = 0 in linear memory
+      EmitLocalSet(b, 0);
+      b.push_back(0x0e);  // br_table
+      EmitU32Leb(b, bsize - 1);
+      for (u32 i = 0; i + 1 < bsize; ++i)
+        EmitU32Leb(b, i);
+      EmitU32Leb(b, bsize - 1);
+      for (u32 idx = 0; idx < bsize; ++idx)
+      {
+        b.push_back(0x0b);
+        const auto& code = cases[idx];
+        if (has_chain_exit && ends_with_ret0(code))
+        {
+          b.insert(b.end(), code.begin(), code.end() - 2);
+          if (idx + 1 < bsize)
+          {
+            b.push_back(0x0c);  // br $chain_exit
+            EmitU32Leb(b, bsize - 1 - idx);
+          }
+        }
+        else
+        {
+          b.insert(b.end(), code.begin(), code.end());
+          if (code.empty() || code.back() != 0x0f)
+            b.push_back(0x0f);
         }
       }
-      else
+      if (has_chain_exit)
       {
-        batch_body.insert(batch_body.end(), code.begin(), code.end());
-        if (code.empty() || code.back() != 0x0f)
-          batch_body.push_back(0x0f);
+        b.push_back(0x0b);  // end $chain_exit
+        EmitFastChainTailCall(b, fc_layout.pc_offset, fc_layout.npc_offset,
+                              fc_layout.downcount_offset, fc_layout.fast_chain_slots_addr,
+                              fc_layout.fast_chain_budget_addr);
+        EmitI32Const(b, 0);
       }
+      b.push_back(0x0b);
+      return WrapWasmBlockModule(b, has_chain_exit);
+    };
+    DumpHex("FC_HAZARD_MIXED_BATCH", build_batch_mod(batch_cases, false));
+    // Templated mtmsr (slot 0) before normal fallthrough-to-$chain_exit (slot 1)
+    DumpHex("FC_HAZARD_TMPL_FIRST_BATCH", build_batch_mod({tmpl_mtmsr.code, ext_norm}, true));
+    {
+      const auto* wptr = reinterpret_cast<const u8*>(tmpl_mtmsr.words.data());
+      DumpHex("FC_HAZARD_TMPL_WORDS", std::vector<u8>(wptr, wptr + tmpl_mtmsr.words.size() * sizeof(u32)));
     }
-    batch_body.push_back(0x0b);  // end $chain_exit
-    EmitFastChainTailCall(batch_body, fc_layout.pc_offset, fc_layout.npc_offset,
-                          fc_layout.downcount_offset, fc_layout.fast_chain_slots_addr,
-                          fc_layout.fast_chain_budget_addr);
-    EmitI32Const(batch_body, 0);
-    batch_body.push_back(0x0b);
-    DumpHex("FC_HAZARD_MIXED_BATCH", WrapWasmBlockModule(batch_body, true));
+    // All-hazard multi-case batch (has_chain_exit == false, size == 2) and single-case hazard batch (size == 1)
+    DumpHex("FC_HAZARD_ALL_BATCH", build_batch_mod({ext_mtmsr_nc, ext_rfi_nc}, false));
+    DumpHex("FC_HAZARD_SINGLE_BATCH", build_batch_mod({ext_mtmsr_nc}, false));
   }
 
   return 0;
@@ -3981,13 +4066,24 @@ int main() {
       const modMtmsrStandalone = Uint8Array.from(Buffer.from(parsed.FC_HAZARD_STANDALONE_MTMSR, "hex"));
       const modRfiStandalone = Uint8Array.from(Buffer.from(parsed.FC_HAZARD_STANDALONE_RFI, "hex"));
       const modCycCfgMtmsr = Uint8Array.from(Buffer.from(parsed.FC_HAZARD_CYCLIC_CFG_MTMSR, "hex"));
-      const modMixedBatch = Uint8Array.from(Buffer.from(parsed.FC_HAZARD_MIXED_BATCH, "hex"));
+      const modCycCfgRfi = Uint8Array.from(Buffer.from(parsed.FC_HAZARD_CYCLIC_CFG_RFI, "hex"));
+      const modPartialNoDc = Uint8Array.from(Buffer.from(parsed.FC_HAZARD_PARTIAL_NODC, "hex"));
+      const modDcbf = Uint8Array.from(Buffer.from(parsed.FC_HAZARD_DCBF, "hex"));
+      const modMtsprHid0 = Uint8Array.from(Buffer.from(parsed.FC_HAZARD_MTSPR_HID0, "hex"));
+      const modAllHazardBatch = Uint8Array.from(Buffer.from(parsed.FC_HAZARD_ALL_BATCH, "hex"));
+      const modSingleHazardBatch = Uint8Array.from(Buffer.from(parsed.FC_HAZARD_SINGLE_BATCH, "hex"));
 
-      // Standalone hazard modules must not even import env.tbl!
+      // Standalone hazard / partial-no-dc / all-hazard batch modules must not even import env.tbl!
       for (const [label, modBytes] of [
         ["standalone mtmsr", modMtmsrStandalone],
         ["standalone rfi", modRfiStandalone],
         ["cyclic CFG mtmsr", modCycCfgMtmsr],
+        ["cyclic CFG rfi", modCycCfgRfi],
+        ["partial internal_dc=0 block", modPartialNoDc],
+        ["standalone dcbf hazard", modDcbf],
+        ["standalone mtspr HID0 hazard", modMtsprHid0],
+        ["all-hazard batch (size=2)", modAllHazardBatch],
+        ["single-hazard batch (size=1)", modSingleHazardBatch],
       ]) {
         const imports = WebAssembly.Module.imports(new WebAssembly.Module(modBytes));
         assert.equal(
@@ -4000,9 +4096,14 @@ int main() {
       const fnMtmsrStandalone = makeTestInstance(modMtmsrStandalone, memory);
       const fnRfiStandalone = makeTestInstance(modRfiStandalone, memory);
       const fnCycCfgMtmsr = makeTestInstance(remapCrTable(parsed.FC_HAZARD_CYCLIC_CFG_MTMSR).bytes, memory);
+      const fnCycCfgRfi = makeTestInstance(remapCrTable(parsed.FC_HAZARD_CYCLIC_CFG_RFI).bytes, memory);
       const fnMixedBatch = makeTestInstance(remapCrTable(parsed.FC_HAZARD_MIXED_BATCH).bytes, memory, { tbl });
+      const fnTmplFirstBatch = makeTestInstance(Buffer.from(parsed.FC_HAZARD_TMPL_FIRST_BATCH, "hex"), memory, { tbl });
+      const fnAllHazardBatch = makeTestInstance(modAllHazardBatch, memory);
+      const fnSingleHazardBatch = makeTestInstance(modSingleHazardBatch, memory);
       tbl.set(1, fnMixedBatch);
       tbl.set(2, fnPoison);
+      tbl.set(3, fnTmplFirstBatch);
 
       const clearFastSlots = () => {
         for (let i = 0; i < 8192; i++) {
@@ -4126,7 +4227,7 @@ int main() {
       assert.equal(dv.getUint32(NPC, true), 0x8003b000);
       assert.equal(dv.getUint32(BUDGET_ADDR, true), 10);
 
-      // 12f: Cyclic CFG ExitBranch mtmsr (standalone with fast_chain_slots/budget enabled)
+      // 12f: Cyclic CFG ExitBranch mtmsr & rfi (standalone with fast_chain_slots/budget enabled)
       u8.fill(0, 0, 0x1500);
       clearFastSlots();
       setFastSlot(0x80035018, 2, 0); // poison cyclic CFG mtmsr exit
@@ -4142,6 +4243,84 @@ int main() {
       assert.equal(dv.getUint32(FEAT, true), 0x0);
       assert.equal(dv.getUint32(NPC, true), 0x80035018);
       assert.equal(dv.getUint32(BUDGET_ADDR, true), 0x8000000a);
+
+      u8.fill(0, 0, 0x1500);
+      clearFastSlots();
+      setFastSlot(0x8003c000, 2, 0); // poison cyclic CFG rfi exit
+      dv.setUint32(MSR, 0x00000000, true);
+      dv.setUint32(FEAT, 0x0, true);
+      dv.setUint32(GPR(4), 0, true);
+      dv.setUint32(SPR(26), 0x8003c000, true);
+      dv.setUint32(SPR(27), 0x0000b032, true);
+      dv.setInt32(DC, 100, true);
+      dv.setUint32(BUDGET_ADDR, 10, true);
+      assert.equal(fnCycCfgRfi(0), 0);
+      assert.equal(poisonCalls, 0, "cyclic CFG ExitBranch rfi must NOT tail-chain");
+      assert.equal(dv.getUint32(GPR(8), true), 1);
+      assert.equal(dv.getUint32(FEAT, true), 0x3);
+      assert.equal(dv.getUint32(NPC, true), 0x8003c000);
+      assert.equal(dv.getUint32(BUDGET_ADDR, true), 0x8000000a);
+
+      // 12g: Partial / internal_downcount_amount==0 block in mixed batch (slot 5) must NOT chain!
+      u8.fill(0, 0, 0x1500);
+      clearFastSlots();
+      setFastSlot(0x80030000, 2, 0); // poison target of norm_ops
+      dv.setInt32(DC, 100, true);
+      dv.setUint32(BUDGET_ADDR, 10, true);
+      assert.equal(fnMixedBatch(5), 0);
+      assert.equal(poisonCalls, 0, "partial internal_dc=0 block in mixed batch must NOT tail-chain");
+      assert.equal(dv.getUint32(GPR(5), true), 1);
+      assert.equal(dv.getInt32(DC, true), 100, "internal_dc=0 block leaves downcount untouched");
+      assert.equal(dv.getUint32(BUDGET_ADDR, true), 10, "0 hops consumed on partial internal_dc=0 block");
+
+      // 12h: Templated mtmsr (slot 0, row in WasmBodyTemplate::LOCAL) BEFORE normal fallthrough-to-$chain_exit (slot 1)
+      const ROW_ADDR = 0x38000; // 64-byte aligned literal row
+      const tmplWords = Buffer.from(parsed.FC_HAZARD_TMPL_WORDS, "hex");
+      u8.set(tmplWords, ROW_ADDR);
+      u8.fill(0, 0, 0x1500);
+      clearFastSlots();
+      setFastSlot(0x80030000, 3, ROW_ADDR | 0); // slot 1 (normal) chains into templated mtmsr slot 0
+      setFastSlot(0x80030008, 2, 0);            // mtmsr next_pc -> POISON
+      dv.setUint32(MSR, 0x00002030, true);
+      dv.setUint32(FEAT, 0x3, true);
+      dv.setUint32(GPR(3), 0x00008000, true);
+      dv.setInt32(DC, 100, true);
+      dv.setUint32(BUDGET_ADDR, 10, true);
+      assert.equal(fnTmplFirstBatch(1), 0); // normal slot 1 (last case, falls through to $chain_exit) -> chains to slot 0 (templated mtmsr) -> stops!
+      assert.equal(poisonCalls, 0, "templated mtmsr in mixed batch must NOT tail-chain");
+      assert.equal(dv.getUint32(GPR(5), true), 1);
+      assert.equal(dv.getUint32(GPR(6), true), 1);
+      assert.equal(dv.getUint32(FEAT, true), 0x0);
+      assert.equal(dv.getUint32(NPC, true), 0x80030008);
+      assert.equal(dv.getUint32(BUDGET_ADDR, true), 9, "1 hop into templated mtmsr, 0 hops out");
+
+      // 12i: All-hazard multi-case batch (has_chain_exit=false, size=2) & single-case hazard batch (size=1)
+      u8.fill(0, 0, 0x1500);
+      clearFastSlots();
+      setFastSlot(0x80030008, 2, 0);
+      setFastSlot(0x8003d000, 2, 0);
+      dv.setUint32(MSR, 0x00002030, true);
+      dv.setUint32(FEAT, 0x3, true);
+      dv.setUint32(GPR(3), 0x00008000, true);
+      dv.setInt32(DC, 100, true);
+      dv.setUint32(BUDGET_ADDR, 10, true);
+      assert.equal(fnAllHazardBatch(0), 0);
+      assert.equal(poisonCalls, 0);
+      assert.equal(dv.getUint32(FEAT, true), 0x0);
+      assert.equal(dv.getUint32(NPC, true), 0x80030008);
+
+      dv.setUint32(SPR(26), 0x8003d000, true);
+      dv.setUint32(SPR(27), 0x0000b032, true);
+      assert.equal(fnAllHazardBatch(1), 0);
+      assert.equal(poisonCalls, 0);
+      assert.equal(dv.getUint32(FEAT, true), 0x3);
+      assert.equal(dv.getUint32(NPC, true), 0x8003d000);
+
+      dv.setUint32(GPR(3), 0x00008000, true);
+      assert.equal(fnSingleHazardBatch(0), 0);
+      assert.equal(poisonCalls, 0);
+      assert.equal(dv.getUint32(FEAT, true), 0x0);
+      assert.equal(dv.getUint32(NPC, true), 0x80030008);
     }
   }
 );
