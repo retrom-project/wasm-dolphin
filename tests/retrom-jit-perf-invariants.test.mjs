@@ -60,6 +60,18 @@ test('retrom PPC WASM JIT perf overlay preserves safety invariants and stays str
   // Fast-chaining return_call_indirect & full v128 FPR register cache + SIMD128 quantized psq_l.
   assert.match(patch, /void EmitFastChainTailCall\([\s\S]*?0x13\);  \/\/ return_call_indirect/);
   assert.match(patch, /void CancelWasmFastChainBudget\(\)/);
+  // Inline mtmsr/rfi fast-chain hazard safety: never tail-chain across MSR/feature_flags mutations.
+  assert.match(patch, /bool IsWasmFastChainHazardOp\(const PPCAnalyst::CodeOp& op\)/);
+  assert.match(
+    patch,
+    /if \(layout\.fast_chain_budget_addr != 0\)[\s\S]*?0x80000000u[\s\S]*?layout\.fast_chain_budget_addr/
+  );
+  assert.match(patch, /if \(!block_chain_safe\)\s*\n\+\s*body\.push_back\(0x0f\);/);
+  assert.match(
+    patch,
+    /DolphinWeb_CachedInterpreterFastOsInterruptCall\([\s\S]*?\{\s*\n\+\s*CancelWasmFastChainBudget\(\);/
+  );
+  assert.match(patch, /!IsWasmFastChainHazardOp\(m_code_buffer\[0\]\)/);
   assert.match(patch, /constexpr u32 WASM_F64_SCRATCH_LOCAL = WASM_SIMD_SCRATCH_LOCAL \+ 1;/);
   assert.match(patch, /void EmitQuantizedLoadPairedFromLocal3\(/);
   assert.match(patch, /void EmitQuantizedStorePairedToLocal3\(/);
