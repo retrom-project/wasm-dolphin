@@ -239,13 +239,6 @@ function axisToByte(axis, invert, center, radius, max) {
   return Math.max(0, Math.min(max, Math.round(center + oriented * radius)));
 }
 
-function unitToTrigger(value, max) {
-  if (!Number.isFinite(value) || value <= 0.05) {
-    return 0;
-  }
-  return Math.max(0, Math.min(max, Math.round(Math.min(1, value) * max)));
-}
-
 export function sampleStandardGamepadWii(pad, modeName = 'wiimote-nunchuk', irCursor = { x: 0, y: 0, visible: true }) {
   const state = defaultWiimoteState(modeName);
   state.irX = Math.max(-4096, Math.min(4096, Math.round(irCursor.x * 4096)));
@@ -267,10 +260,10 @@ export function sampleStandardGamepadWii(pad, modeName = 'wiimote-nunchuk', irCu
     state.classicLY = axisToByte(ly, true, 32, 24, 63);
     state.classicRX = axisToByte(rx, false, 16, 12, 31);
     state.classicRY = axisToByte(ry, true, 16, 12, 31);
-    const lt = pad.buttons?.[6];
-    const rt = pad.buttons?.[7];
-    state.classicLT = unitToTrigger(typeof lt?.value === 'number' ? lt.value : (lt?.pressed ? 1 : 0), 31);
-    state.classicRT = unitToTrigger(typeof rt?.value === 'number' ? rt.value : (rt?.pressed ? 1 : 0), 31);
+    const lPressed = Boolean(state.extButtons & CLASSIC_BUTTONS.L);
+    const rPressed = Boolean(state.extButtons & CLASSIC_BUTTONS.R);
+    state.classicLT = lPressed ? 31 : 0;
+    state.classicRT = rPressed ? 31 : 0;
     return state;
   }
 
@@ -282,8 +275,16 @@ export function sampleStandardGamepadWii(pad, modeName = 'wiimote-nunchuk', irCu
       state.buttons = (state.buttons | WIIMOTE_BUTTONS[name]) >>> 0;
     }
   }
-  state.nunchukX = axisToByte(lx, false, 0x80, 0x60, 0xff);
-  state.nunchukY = axisToByte(ly, true, 0x80, 0x60, 0xff);
+  if (state.mode === WII_CONTROLLER_MODES.wiimote || state.mode === WII_CONTROLLER_MODES['wiimote-sideways']) {
+    // D-pad-only Wii modes have no Nunchuk analog stick; mirror left stick to D-pad (same 0.4 threshold as Retrom standard joypads).
+    if (lx < -0.4) state.buttons = (state.buttons | WIIMOTE_BUTTONS.LEFT) >>> 0;
+    if (lx > 0.4) state.buttons = (state.buttons | WIIMOTE_BUTTONS.RIGHT) >>> 0;
+    if (ly < -0.4) state.buttons = (state.buttons | WIIMOTE_BUTTONS.UP) >>> 0;
+    if (ly > 0.4) state.buttons = (state.buttons | WIIMOTE_BUTTONS.DOWN) >>> 0;
+  } else {
+    state.nunchukX = axisToByte(lx, false, 0x80, 0x60, 0xff);
+    state.nunchukY = axisToByte(ly, true, 0x80, 0x60, 0xff);
+  }
   return state;
 }
 
@@ -330,8 +331,15 @@ export function mergeWiiPadAndKeyboard(padState, pressedKeys, pointerDown = fals
   const right = pressedKeys.has('KeyD');
   const up = pressedKeys.has('KeyW');
   const down = pressedKeys.has('KeyS');
-  if (left !== right) state.nunchukX = right ? 0xe0 : 0x20;
-  if (up !== down) state.nunchukY = up ? 0xe0 : 0x20;
+  if (state.mode === WII_CONTROLLER_MODES.wiimote || state.mode === WII_CONTROLLER_MODES['wiimote-sideways']) {
+    if (left && !right) state.buttons = (state.buttons | WIIMOTE_BUTTONS.LEFT) >>> 0;
+    if (right && !left) state.buttons = (state.buttons | WIIMOTE_BUTTONS.RIGHT) >>> 0;
+    if (up && !down) state.buttons = (state.buttons | WIIMOTE_BUTTONS.UP) >>> 0;
+    if (down && !up) state.buttons = (state.buttons | WIIMOTE_BUTTONS.DOWN) >>> 0;
+  } else {
+    if (left !== right) state.nunchukX = right ? 0xe0 : 0x20;
+    if (up !== down) state.nunchukY = up ? 0xe0 : 0x20;
+  }
   return state;
 }
 

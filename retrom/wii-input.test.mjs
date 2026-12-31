@@ -52,12 +52,20 @@ test('sampleStandardGamepadWii and mergeWiiPadAndKeyboard cover Nunchuk, Sideway
   assert.equal(nunchuk.irY, -1024);
 
   const sideways = sampleStandardGamepadWii(
-    { connected: true, mapping: 'standard', buttons, axes: [0, 0, 0, 0] },
+    { connected: true, mapping: 'standard', buttons, axes: [-0.8, 0.8, 0, 0] },
     'wiimote-sideways'
   );
   assert.equal(sideways.mode, WII_CONTROLLER_MODES['wiimote-sideways']);
   assert.equal(Boolean(sideways.buttons & WIIMOTE_BUTTONS.TWO), true);
   assert.equal(Boolean(sideways.buttons & WIIMOTE_BUTTONS.SHAKE), true);
+  assert.equal(Boolean(sideways.buttons & WIIMOTE_BUTTONS.LEFT), true);
+  assert.equal(Boolean(sideways.buttons & WIIMOTE_BUTTONS.DOWN), true);
+  assert.equal(sideways.nunchukX, 0x80);
+  assert.equal(sideways.nunchukY, 0x80);
+
+  const sidewaysKeys = mergeWiiPadAndKeyboard(defaultWiimoteState('wiimote-sideways'), new Set(['KeyW', 'KeyD']));
+  assert.equal(Boolean(sidewaysKeys.buttons & WIIMOTE_BUTTONS.UP), true);
+  assert.equal(Boolean(sidewaysKeys.buttons & WIIMOTE_BUTTONS.RIGHT), true);
 
   const classic = sampleStandardGamepadWii(
     { connected: true, mapping: 'standard', buttons, axes: [1, -1, -1, 1] },
@@ -67,10 +75,21 @@ test('sampleStandardGamepadWii and mergeWiiPadAndKeyboard cover Nunchuk, Sideway
   assert.equal(Boolean(classic.extButtons & CLASSIC_BUTTONS.A), true);
   assert.equal(Boolean(classic.extButtons & CLASSIC_BUTTONS.L), true);
   assert.equal(Boolean(classic.extButtons & CLASSIC_BUTTONS.R), true);
+  assert.equal(classic.classicLT, 31);
+  assert.equal(classic.classicRT, 31);
   assert.equal(classic.classicLX, 56);
   assert.equal(classic.classicLY, 56);
   assert.equal(classic.classicRX, 4);
   assert.equal(classic.classicRY, 4);
+
+  const classicZlOnlyButtons = Array.from({ length: 16 }, () => ({ pressed: false, value: 0 }));
+  classicZlOnlyButtons[6] = { pressed: true, value: 1 };
+  const classicZlOnly = sampleStandardGamepadWii(
+    { connected: true, mapping: 'standard', buttons: classicZlOnlyButtons, axes: [0, 0, 0, 0] },
+    'classic'
+  );
+  assert.equal(Boolean(classicZlOnly.extButtons & CLASSIC_BUTTONS.ZL), true);
+  assert.equal(classicZlOnly.classicLT, 0);
 
   const merged = mergeWiiPadAndKeyboard(defaultWiimoteState('wiimote-nunchuk'), new Set(['KeyX', 'Space', 'KeyW']));
   assert.equal(Boolean(merged.buttons & WIIMOTE_BUTTONS.A), true);
