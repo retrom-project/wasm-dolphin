@@ -622,6 +622,63 @@ int main() {
     DumpHex("WII_MEM2_LMW", ld_mod);
   }
 
+  // 10) Cyclic CFG region with partial early-return leaf call (beqlr fast return + cold external exit)
+  {
+    WasmCfgRegionPlan cfg{};
+    cfg.has_cycle = true;
+    cfg.needs_dispatch_table = false;
+    cfg.perfmon_off = true;
+    // Block 0: addi r5, r5, 1; bl 0x80081000 (LeafCall -> fall_idx = 1)
+    WasmCfgBlock b0{};
+    b0.start_pc = 0x8000a000u;
+    b0.term_kind = WasmCfgBlock::TermKind::LeafCall;
+    b0.fall_idx = 1;
+    b0.fall_pc = 0x8000a008u;
+    b0.cycles = 2;
+    b0.ops.push_back(MakeOp(0x38a50001u, 0x8000a000u, &kIntOp, BitSet32{5}, BitSet32{5}));
+    b0.ops.push_back(MakeOp(0x48077001u, 0x8000a004u, &kIntOp, {}, {}, true));
+
+    // Partial leaf:
+    //   lb0: cmpwi r3, 0; beqlr (fast return when r3 == 0; else fall_idx = 1)
+    //   lb1: b 0x80099900 (cold tail-call -> taken_idx = -1, external exit!)
+    WasmCfgLeafBlock lb0{};
+    lb0.start_pc = 0x80081000u;
+    lb0.kind = WasmCfgLeafBlock::Kind::BcLr;
+    lb0.fall_idx = 1;
+    lb0.fall_pc = 0x80081008u;
+    lb0.cycles = 2;
+    lb0.ops.push_back(MakeOp(0x2c030000u, 0x80081000u, &kIntOp, BitSet32{3}, {}));
+    lb0.ops.push_back(MakeOp(0x4d820020u, 0x80081004u, &kIntOp, {}, {}, true));
+
+    WasmCfgLeafBlock lb1{};
+    lb1.start_pc = 0x80081008u;
+    lb1.kind = WasmCfgLeafBlock::Kind::B;
+    lb1.taken_idx = -1;
+    lb1.taken_pc = 0x80099900u;
+    lb1.cycles = 1;
+    lb1.ops.push_back(MakeOp(0x480188f8u, 0x80081008u, &kIntOp, {}, {}, true));
+
+    b0.leaf_blocks.push_back(std::move(lb0));
+    b0.leaf_blocks.push_back(std::move(lb1));
+    b0.leaf_cycles = 3;
+    b0.leaf_ops_count = 3;
+
+    // Block 1: b 0x8000a000 (back-edge to block 0!)
+    WasmCfgBlock b1{};
+    b1.start_pc = 0x8000a008u;
+    b1.term_kind = WasmCfgBlock::TermKind::B;
+    b1.taken_idx = 0;
+    b1.taken_pc = 0x8000a000u;
+    b1.cycles = 1;
+    b1.ops.push_back(MakeOp(0x4bfffff8u, 0x8000a008u, &kIntOp, {}, {}, true));
+
+    cfg.blocks.push_back(std::move(b0));
+    cfg.blocks.push_back(std::move(b1));
+    auto mod = BuildWasmCfgRegionModule(cfg, layout);
+    if (mod.empty()) return 21;
+    DumpHex("WII_CFG_PARTIAL_LEAF_EARLY_RET", mod);
+  }
+
   return 0;
 }
 `;
@@ -928,6 +985,31 @@ int main() {
       assert.equal(dv.getUint32(GPR(29), true), 0x55667788);
       assert.equal(dv.getUint32(GPR(30), true), 0x99aabbcc);
       assert.equal(dv.getUint32(GPR(31), true), 0xddeeff00);
+    }
+
+    // --- 10. Verify cyclic CFG with partial early-return leaf (fast loop + cold exit) ---
+    {
+      u8.fill(0, 0, 0x1500);
+      const fn = makeTestInstance(modules.WII_CFG_PARTIAL_LEAF_EARLY_RET, memory);
+      // Case A: r3 == 0 -> beqlr taken every iteration -> runs 5 iterations inside WASM (5 cycles/iter)!
+      dv.setUint32(GPR(3), 0, true);
+      dv.setUint32(GPR(5), 0, true);
+      dv.setInt32(DC, 25, true);
+      assert.equal(fn(0), 0);
+      assert.equal(dv.getUint32(GPR(5), true), 5, "fast early-return loop runs 5 iterations inline");
+      assert.equal(dv.getInt32(DC, true), 0, "downcount exhausted exactly");
+      assert.equal(dv.getUint32(NPC, true), 0x8000a000, "loop pauses at block 0");
+      assert.equal(dv.getUint32(SPR(8), true), 0x8000a008, "LR set to call_pc + 4");
+
+      // Case B: r3 == 1 -> beqlr NOT taken -> cold tail-call external exit to 0x80099900!
+      dv.setUint32(GPR(3), 1, true);
+      dv.setUint32(GPR(5), 10, true);
+      dv.setInt32(DC, 25, true);
+      assert.equal(fn(0), 0);
+      assert.equal(dv.getUint32(GPR(5), true), 11, "caller op executed once before cold exit");
+      assert.equal(dv.getInt32(DC, true), 20, "exact 5 cycles charged (2+2+1)");
+      assert.equal(dv.getUint32(NPC, true), 0x80099900, "cold tail-call target written to NPC");
+      assert.equal(dv.getUint32(SPR(8), true), 0x8000a008, "LR preserved for cold tail-call");
     }
   }
 );

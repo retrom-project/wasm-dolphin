@@ -301,6 +301,7 @@ test('Wii region-free WAD fallback and Wii JIT perf patches stay strictly generi
   assert.match(jitWiiPatch, /SUPER_HOT_PROMOTE_CAP = 12288;/);
   assert.match(jitWiiPatch, /struct L1DispatchCache/);
   assert.match(jitWiiPatch, /s_super_sample_cd = 61u;/);
+  assert.match(jitWiiPatch, /bool has_leaf_return = false;/);
   assert.match(jitWiiPatch, /if \(\(ppc_state\.feature_flags & FEATURE_FLAG_PERFMON\) != 0\) \[\[unlikely\]\]/);
 
   // Disc bridge read-ahead slab cache for synchronous worker preads.
