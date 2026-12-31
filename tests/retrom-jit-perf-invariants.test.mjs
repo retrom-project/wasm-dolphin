@@ -49,11 +49,27 @@ test('retrom PPC WASM JIT perf overlay preserves safety invariants and stays str
   assert.match(patch, /DolphinWeb_CachedInterpreterLfd\([\s\S]*?FlushGatherPipeIfPending/);
   assert.match(patch, /DolphinWeb_CachedInterpreterFctiwz\([\s\S]*?FlushGatherPipeIfPending/);
 
-  // Paired-single scalar mul/madd snapshots FC[scalar_lane] before writing FD.ps0.
+  // Paired-single scalar mul/madd broadcasts FC[scalar_lane] via SIMD128 before writing FD (FD==FC safe).
   assert.match(
     patch,
-    /EmitStateLoadF64\(body, PsOffset\(layout, inst\.FC, scalar_lane\)\);\s*\n\+\s*EmitLocalSet\(body, 6\);/
+    /void EmitPairedSingleScalarMulAdd[\s\S]*?EmitLoadPsV128\(body, layout, inst\.FC\);[\s\S]*?EmitSimdOp\(body, 0x0du\);[\s\S]*?EmitStorePsV128Suffix\(body, layout, inst\.FD\);/
   );
+  // Bug 1/2 correctness invariants: CR forwarding on CTR+CR branches & back-edge cold-exit CR liveness.
+  assert.match(patch, /void EmitCrBit\([\s\S]*?std::optional<u32> cr_field = std::nullopt\)/);
+  assert.match(patch, /const auto edge_live_with_exits = \[&\]\(s32 tidx, s32 src_bi\)/);
+  // Fast-chaining return_call_indirect & full v128 FPR register cache + SIMD128 quantized psq_l.
+  assert.match(patch, /void EmitFastChainTailCall\([\s\S]*?0x13\);  \/\/ return_call_indirect/);
+  assert.match(patch, /void CancelWasmFastChainBudget\(\)/);
+  assert.match(patch, /constexpr u32 WASM_F64_SCRATCH_LOCAL = WASM_SIMD_SCRATCH_LOCAL \+ 1;/);
+  assert.match(patch, /void EmitQuantizedLoadPairedFromLocal3\(/);
+  assert.match(patch, /void EmitQuantizedStorePairedToLocal3\(/);
+  assert.match(patch, /void EmitPsqGenericQuantized\(/);
+  assert.match(patch, /constexpr u32 WASM_XER_CA_LOCAL = 5;/);
+  assert.match(patch, /const bool allow_hot_single_op_chain =/);
+  assert.match(patch, /std::vector<bool> block_has_self_edge\(n, false\);/);
+  assert.match(patch, /if \(dispatch_targets\.size\(\) == 2\)/);
+  assert.match(patch, /u64 rpo_vis = u64\{1\};/);
+  assert.match(patch, /bool try_ram_float_fallback = false\)/);
 
   // mcrf (OPCD 19, SUBOP10 0) copies full 64-bit CR field directly (never falls into EmitCrLogical).
   assert.match(
@@ -102,8 +118,11 @@ test('retrom PPC WASM JIT perf overlay preserves safety invariants and stays str
   );
   assert.match(patch, /rit->second\.content_hash == raw_hash/);
 
-  // Strictly generic: no GameCube title IDs in the perf patch.
-  for (const gameId of ['GM8E01', 'GSAE01', 'PZLE01', 'GXXE01', 'GALE01', 'G4QE01']) {
+  // Strictly generic: no GameCube/Wii/VC title IDs in the perf patch.
+  for (const gameId of [
+    'GM8E01', 'GSAE01', 'PZLE01', 'GXXE01', 'GALE01', 'G4QE01',
+    'R3IJ01', 'R3ME01', 'R3MJ01', 'RM3E01', 'RM3J01', 'NAJ8', 'NAAE',
+  ]) {
     assert.equal(patch.includes(gameId), false, `patch must not branch on game ID ${gameId}`);
   }
 });
