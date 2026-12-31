@@ -320,6 +320,18 @@ test('Wii region-free WAD fallback and Wii JIT perf patches stay strictly generi
     /Config::SetBase\(Config::GFX_HACK_SKIP_XFB_COPY_TO_RAM,\s*\n\s*s_video_backend == "OGL" \|\| s_video_backend == "WebGPU"\);/
   );
 
+  // 0009: WebGPU reverse-Z depth convention keeps fast-depth zCoord, per-pixel depth,
+  // EFB depth copies, and clear depth aligned with bSupportsReversedDepthRange=false
+  // (rawpos.z = 1 - z_gx; near=1.0, far=0.0, matching depthClearValue=0.0 and flipped compares).
+  const revZPatch = readFileSync(
+    join(root, 'patches/dolphin-wasm/retrom/0009-retrom-webgpu-reverse-z-depth-fog.patch'),
+    'utf8'
+  );
+  assert.match(revZPatch, /\+    if \(!host_config\.backend_reversed_depth_range\)\n       out\.Write\("\\tint zCoord = int\(\(1\.0 - rawpos\.z\) \* 16777216\.0\);\\n"\);/);
+  assert.match(revZPatch, /\+    if \(!host_config\.backend_reversed_depth_range\)\n       out\.Write\("  int zCoord = int\(\(1\.0 - rawpos\.z\) \* 16777216\.0\);\\n"\);/);
+  assert.match(revZPatch, /\+    if \(!g_backend_info\.bSupportsReversedDepthRange\)\n       code\.Write\("  tex_sample\.x = 1\.0 - tex_sample\.x;\\n"\);/);
+  assert.match(revZPatch, /\+    if \(!g_backend_info\.bSupportsReversedDepthRange\)\n       out\.Write\("  tex_sample\.x = 1\.0 - tex_sample\.x;\\n"\);/);
+
   for (const gameId of [
     'GM8E01', 'GSAE01', 'PZLE01', 'GXXE01', 'GALE01', 'G4QE01',
     'JADE', 'NAJ8', 'RMCP01', 'RMCE01', 'SF8P01', 'SF8E01', 'R3ME01', 'SB4E01', 'SMNE01'
@@ -327,6 +339,7 @@ test('Wii region-free WAD fallback and Wii JIT perf patches stay strictly generi
     assert.equal(wadPatch.includes(gameId), false, `0007 patch must not branch on game ID ${gameId}`);
     assert.equal(jitWiiPatch.includes(gameId), false, `0002 patch must not branch on game ID ${gameId}`);
     assert.equal(blitPatch.includes(gameId), false, `0008 patch must not branch on game ID ${gameId}`);
+    assert.equal(revZPatch.includes(gameId), false, `0009 patch must not branch on game ID ${gameId}`);
     assert.equal(discBridgeSrc.includes(gameId), false, `disc-bridge.mjs must not branch on game ID ${gameId}`);
   }
 });
