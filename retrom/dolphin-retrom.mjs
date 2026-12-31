@@ -35,6 +35,13 @@ const MIN_SURFACE_HEIGHT = 240;
 const MAX_SURFACE_WIDTH = 1920;
 const MAX_SURFACE_HEIGHT = 1440;
 const BOOT_FIRST_FRAME_TIMEOUT_MS = 120000;
+const OPERATION_TIMEOUT_MS = 15000;
+const STARTUP_OPERATION_TIMEOUT_MS = 90000;
+const CHECKPOINT_OPERATION_TIMEOUT_MS = 45000;
+const STOP_TIMEOUT_ACTIVE_IO_MS = 500;
+const STOP_TIMEOUT_IDLE_MS = 1500;
+const PAUSE_ACTIVE_IO_YIELD_MS = 250;
+const AUDIO_CLOSE_TIMEOUT_MS = 250;
 const LEGACY_AUDIO_PUMP_MS = 15;
 const LEGACY_AUDIO_TARGET_LEAD_S = 0.12;
 const LEGACY_AUDIO_START_LEAD_S = 0.05;
@@ -128,6 +135,7 @@ export async function createRetromDolphin(options) {
   options.target.append(canvas);
 
   let stopped = false;
+  let stopPromise = null;
   let failure = null;
   let worker = null;
   let discBridge = null;
@@ -137,7 +145,12 @@ export async function createRetromDolphin(options) {
   let presentedFrames = 0;
   let latestCoreFrame = 0;
   let paused = false;
+  let pauseUnconfirmed = false;
   let checkpointInFlight = false;
+  let ioActive = false;
+  let ioEpoch = 0;
+  let ioAborted = false;
+  let workerCrashed = false;
   let volume = 1;
   let audioCtx = null;
   let gainNode = null;
@@ -157,6 +170,68 @@ export async function createRetromDolphin(options) {
   const wiimoteStateView = wiimoteStateSab ? new Int32Array(wiimoteStateSab) : null;
   const reader = options.content.disc;
 
+  const scheduleTimeout = (fn, ms) =>
+    (typeof win.setTimeout === 'function' ? win.setTimeout(fn, ms) : setTimeout(fn, ms));
+  const cancelTimeout = (id) => {
+    if (id === null || id === undefined) {
+      return;
+    }
+    if (typeof win.clearTimeout === 'function') {
+      win.clearTimeout(id);
+    } else {
+      clearTimeout(id);
+    }
+  };
+  const clearPendingTimer = (entry) => {
+    if (entry.timer !== null) {
+      cancelTimeout(entry.timer);
+      entry.timer = null;
+    }
+  };
+  const armPendingTimer = (id, entry) => {
+    clearPendingTimer(entry);
+    if (entry.yieldOnActiveIo && ioActive) {
+      entry.timer = scheduleTimeout(() => {
+        if (!pending.delete(id)) {
+          return;
+        }
+        entry.resolve({ paused: true, yieldedOnActiveIo: true });
+      }, PAUSE_ACTIVE_IO_YIELD_MS);
+      return;
+    }
+    if (entry.deferOnIo && ioActive) {
+      return;
+    }
+    entry.timer = scheduleTimeout(() => {
+      if (!pending.delete(id)) {
+        return;
+      }
+      entry.reject(Error('DOLPHIN_OPERATION_TIMEOUT'));
+    }, entry.timeoutMs);
+  };
+
+  const onContentIo = (phase) => {
+    if (phase === 'start') {
+      ioActive = true;
+      ioEpoch += 1;
+      for (const [id, entry] of pending) {
+        if (entry.deferOnIo || entry.yieldOnActiveIo) {
+          armPendingTimer(id, entry);
+        }
+      }
+    } else if (phase === 'error') {
+      ioAborted = true;
+    } else {
+      ioActive = false;
+      ioEpoch += 1;
+      for (const [id, entry] of pending) {
+        if (entry.deferOnIo || entry.yieldOnActiveIo) {
+          armPendingTimer(id, entry);
+        }
+      }
+    }
+  };
+
   const reportFailure = (error) => {
     if (stopped || failure) {
       return;
@@ -167,21 +242,46 @@ export async function createRetromDolphin(options) {
 
   const rejectAllPending = (error) => {
     for (const entry of pending.values()) {
+      clearPendingTimer(entry);
       entry.reject(error);
     }
     pending.clear();
   };
 
-  const requestWorker = (type, payload = {}, transfer = []) => {
-    if (!worker || stopped) {
+  const defaultTimeoutFor = (type) => {
+    if (type === 'stopCore') {
+      return (ioActive || ioAborted || workerCrashed || failure)
+        ? STOP_TIMEOUT_ACTIVE_IO_MS
+        : STOP_TIMEOUT_IDLE_MS;
+    }
+    if (type === 'waitForCoreReady') {
+      return BOOT_FIRST_FRAME_TIMEOUT_MS + 5000;
+    }
+    if (type === 'load' || type === 'mountContentBridge') {
+      return STARTUP_OPERATION_TIMEOUT_MS;
+    }
+    if (type === 'saveCheckpointFiles' || type === 'loadStateFileChecked') {
+      return CHECKPOINT_OPERATION_TIMEOUT_MS;
+    }
+    return OPERATION_TIMEOUT_MS;
+  };
+
+  const requestWorker = (type, payload = {}, transfer = [], requestOptions = {}) => {
+    if (!worker || (stopped && !requestOptions.allowWhileStopping)) {
       return Promise.reject(failure ?? Error('DOLPHIN_RUNTIME_EXITED'));
     }
     const id = nextRequestId++;
+    const timeoutMs = requestOptions.timeoutMs ?? defaultTimeoutFor(type);
+    const deferOnIo = requestOptions.deferOnIo ?? (type !== 'stopCore');
+    const yieldOnActiveIo = Boolean(requestOptions.yieldOnActiveIo);
     return new Promise((resolve, reject) => {
-      pending.set(id, { resolve, reject, type });
+      const entry = { resolve, reject, type, timer: null, timeoutMs, deferOnIo, yieldOnActiveIo };
+      pending.set(id, entry);
+      armPendingTimer(id, entry);
       try {
         worker.postMessage({ id, type, payload }, transfer);
       } catch (error) {
+        clearPendingTimer(entry);
         pending.delete(id);
         reject(error);
       }
@@ -334,11 +434,16 @@ export async function createRetromDolphin(options) {
     startLegacyAudioPump();
   };
 
-  const stop = async () => {
+  const onStartupAbort = () => {
+    void stop();
+  };
+
+  const stopInternal = async () => {
     if (stopped) {
       return;
     }
     stopped = true;
+    options.signal?.removeEventListener('abort', onStartupAbort);
     input?.stop();
     input = null;
     stopLegacyAudioPump();
@@ -348,26 +453,45 @@ export async function createRetromDolphin(options) {
     }
     workletActive = false;
     workletRing = null;
-    if (audioCtx) {
-      await audioCtx.close().catch(() => {});
-      audioCtx = null;
-    }
-    gainNode = null;
+    const wasIoActive = ioActive || Boolean(discBridge?.isIoActive?.());
+    const skipNativeStop = Boolean(wasIoActive || ioAborted || workerCrashed || failure);
+    // Close disc bridge first so any worker/pthread blocked in Atomics.wait wakes immediately.
     discBridge?.close();
     discBridge = null;
     if (worker) {
       const currentWorker = worker;
-      worker = null;
       rejectAllPending(Error('DOLPHIN_RUNTIME_EXITED'));
+      const stopTimeoutMs = skipNativeStop ? STOP_TIMEOUT_ACTIVE_IO_MS : STOP_TIMEOUT_IDLE_MS;
       try {
-        currentWorker.postMessage({ id: nextRequestId++, type: 'stopCore', payload: {} });
-      } catch {}
-      await sleep(30);
-      try {
-        currentWorker.terminate();
-      } catch {}
+        await requestWorker(
+          'stopCore',
+          { skipNativeStop },
+          [],
+          { timeoutMs: stopTimeoutMs, deferOnIo: false, allowWhileStopping: true }
+        );
+      } catch {
+        // Bound stop teardown cleanly before terminating the worker.
+      } finally {
+        worker = null;
+        rejectAllPending(Error('DOLPHIN_RUNTIME_EXITED'));
+        try {
+          currentWorker.terminate();
+        } catch {}
+      }
     }
+    if (audioCtx) {
+      await Promise.race([audioCtx.close().catch(() => {}), sleep(AUDIO_CLOSE_TIMEOUT_MS)]);
+      audioCtx = null;
+    }
+    gainNode = null;
     canvas.remove();
+  };
+
+  const stop = () => {
+    if (!stopPromise) {
+      stopPromise = stopInternal();
+    }
+    return stopPromise;
   };
 
   const sendInputState = (state) => {
@@ -402,6 +526,7 @@ export async function createRetromDolphin(options) {
     if (options.signal?.aborted) {
       throw Error('DOLPHIN_RUNTIME_EXITED');
     }
+    options.signal?.addEventListener('abort', onStartupAbort, { once: true });
 
     const header = new Uint8Array(Math.min(256, options.disc.sizeBytes));
     await reader.readInto(0, header, options.signal);
@@ -415,7 +540,7 @@ export async function createRetromDolphin(options) {
       throw Error('DOLPHIN_RUNTIME_EXITED');
     }
 
-    discBridge = attachContentBridge(reader, reportFailure);
+    discBridge = attachContentBridge(reader, reportFailure, onContentIo);
 
     worker = new win.Worker(workerUrl, { type: 'module', name: 'dolphin-retrom-worker' });
     worker.addEventListener('message', (event) => {
@@ -446,6 +571,11 @@ export async function createRetromDolphin(options) {
         }
         return;
       }
+      if (msg.type === 'coreCrashed') {
+        workerCrashed = true;
+        reportFailure(Error(msg.reason || 'DOLPHIN_CORE_ABORTED'));
+        return;
+      }
       if (msg.type === 'status') {
         return;
       }
@@ -453,6 +583,7 @@ export async function createRetromDolphin(options) {
         const entry = pending.get(msg.id);
         if (entry) {
           pending.delete(msg.id);
+          clearPendingTimer(entry);
           if (msg.ok) {
             entry.resolve(msg);
           } else {
@@ -462,6 +593,7 @@ export async function createRetromDolphin(options) {
       }
     });
     worker.addEventListener('error', (event) => {
+      workerCrashed = true;
       const err = Error(event.message || 'DOLPHIN_WORKER_ERROR');
       rejectAllPending(err);
       reportFailure(err);
@@ -534,7 +666,8 @@ export async function createRetromDolphin(options) {
       throw failure;
     }
 
-    const bootDeadline = performance.now() + BOOT_FIRST_FRAME_TIMEOUT_MS;
+    let bootDeadline = performance.now() + BOOT_FIRST_FRAME_TIMEOUT_MS;
+    let bootSeenIoEpoch = ioEpoch;
     while (performance.now() < bootDeadline) {
       if (stopped || options.signal?.aborted) {
         throw Error('DOLPHIN_RUNTIME_EXITED');
@@ -544,6 +677,10 @@ export async function createRetromDolphin(options) {
       }
       if (presentedFrames > 0) {
         break;
+      }
+      if (ioActive || ioEpoch !== bootSeenIoEpoch) {
+        bootSeenIoEpoch = ioEpoch;
+        bootDeadline = performance.now() + BOOT_FIRST_FRAME_TIMEOUT_MS;
       }
       await sleep(25);
     }
@@ -559,13 +696,18 @@ export async function createRetromDolphin(options) {
         throw Error('DOLPHIN_RESTORE_STATE_FAILED');
       }
       const framesBeforeRestore = presentedFrames;
-      const settleDeadline = performance.now() + 10000;
+      let settleDeadline = performance.now() + 10000;
+      let settleSeenIoEpoch = ioEpoch;
       while (performance.now() < settleDeadline && presentedFrames === framesBeforeRestore) {
         if (stopped || options.signal?.aborted) {
           throw Error('DOLPHIN_RUNTIME_EXITED');
         }
         if (failure) {
           throw failure;
+        }
+        if (ioActive || ioEpoch !== settleSeenIoEpoch) {
+          settleSeenIoEpoch = ioEpoch;
+          settleDeadline = performance.now() + 10000;
         }
         await sleep(20);
       }
@@ -576,6 +718,7 @@ export async function createRetromDolphin(options) {
       throw Error('DOLPHIN_RUNTIME_EXITED');
     }
 
+    options.signal?.removeEventListener('abort', onStartupAbort);
     input = isWii
       ? bindWiiInput(sendWiimoteState, canvas, win, requestedWiiController, unlockAudio)
       : bindInput(sendInputState, canvas, win, unlockAudio);
@@ -592,19 +735,36 @@ export async function createRetromDolphin(options) {
       if (stopped || failure) {
         throw failure ?? Error('DOLPHIN_RUNTIME_EXITED');
       }
+      const wasPaused = paused;
       input?.pause();
-      await requestWorker('setCorePaused', { paused: true });
       paused = true;
       applyVolumeGain();
       if (audioCtx && audioCtx.state === 'running') {
         await audioCtx.suspend().catch(() => {});
+      }
+      if (ioAborted || workerCrashed) {
+        return;
+      }
+      try {
+        const reply = await requestWorker('setCorePaused', { paused: true }, [], {
+          yieldOnActiveIo: true,
+        });
+        pauseUnconfirmed = Boolean(reply?.yieldedOnActiveIo);
+      } catch (error) {
+        paused = wasPaused;
+        applyVolumeGain();
+        throw error;
       }
     },
     async resume() {
       if (stopped || failure) {
         throw failure ?? Error('DOLPHIN_RUNTIME_EXITED');
       }
+      if (ioAborted || workerCrashed) {
+        throw failure ?? Error('DOLPHIN_CORE_ABORTED');
+      }
       await requestWorker('setCorePaused', { paused: false });
+      pauseUnconfirmed = false;
       paused = false;
       applyVolumeGain();
       unlockAudio();
@@ -623,9 +783,10 @@ export async function createRetromDolphin(options) {
       let failed = false;
       try {
         input?.pause();
-        if (!wasPaused) {
+        if (!wasPaused || pauseUnconfirmed) {
           await requestWorker('setCorePaused', { paused: true });
-          pausedCore = true;
+          pauseUnconfirmed = false;
+          pausedCore = !wasPaused;
         }
         const captured = await requestWorker('saveCheckpointFiles');
         if (!captured?.saved || !captured.stateBytes) {

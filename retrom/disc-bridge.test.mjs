@@ -205,3 +205,54 @@ test('createContentIoFs exposes read-only file node with seek and EIO propagatio
   assert.throws(() => fsBackend.stream_ops.read({ node }, dst, 0, 8, 512), /errno 29/);
   assert.throws(() => fsBackend.stream_ops.write(), /errno 29/);
 });
+
+test('attachContentBridge and createWorkerContentReader report IO lifecycle and abort cleanly on close', async () => {
+  const hostEvents = [];
+  let activeSignal = null;
+  const reader = {
+    sizeBytes: 4096,
+    readInto(_offset, _target, signal) {
+      activeSignal = signal;
+      return new Promise((_resolve, reject) => {
+        signal.addEventListener('abort', () => reject(signal.reason ?? Error('CONTENT_IO_ABORTED')), { once: true });
+      });
+    },
+  };
+  let fatalError = null;
+  const bridge = attachContentBridge(reader, (err) => { fatalError = err; }, (phase) => { hostEvents.push(phase); });
+  try {
+    const workerCode = `
+      import { parentPort, workerData } from 'node:worker_threads';
+      import { createWorkerContentReader } from ${JSON.stringify(new URL('./disc-bridge.mjs', import.meta.url).href)};
+      const workerEvents = [];
+      const r = createWorkerContentReader(workerData.sab, workerData.sizeBytes, (phase) => workerEvents.push(phase));
+      const rc = r.readSync(0, new Uint8Array(64), 0, 64);
+      parentPort.postMessage({ rc, workerEvents });
+    `;
+    const workerDone = new Promise((resolve, reject) => {
+      const worker = new Worker(workerCode, {
+        eval: true,
+        workerData: { sab: bridge.sab, sizeBytes: 4096 },
+      });
+      worker.once('message', resolve);
+      worker.once('error', reject);
+    });
+    for (let i = 0; i < 100 && !activeSignal; i += 1) {
+      await new Promise((r) => setTimeout(r, 5));
+    }
+    assert.ok(activeSignal, 'read should be in flight');
+    assert.equal(bridge.isIoActive(), true);
+    bridge.close();
+    const result = await workerDone;
+    assert.equal(result.rc, -5);
+    assert.deepEqual(result.workerEvents, ['start', 'error', 'end']);
+    assert.equal(activeSignal.aborted, true);
+    assert.equal(fatalError, null);
+    assert.equal(bridge.isIoActive(), false);
+    assert.ok(hostEvents.includes('start'));
+    assert.ok(hostEvents.includes('error'));
+    assert.ok(hostEvents.includes('end'));
+  } finally {
+    bridge.close();
+  }
+});

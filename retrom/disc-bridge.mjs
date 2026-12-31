@@ -129,7 +129,7 @@ function cancellable(promise, signal) {
  * Content I/O owns Range windowing, persistent caching, outage recovery, and
  * abort semantics.
  */
-export function attachContentBridge(reader, reportFailure) {
+export function attachContentBridge(reader, reportFailure, options = {}) {
   if (typeof SharedArrayBuffer !== 'function') {
     throw Error('DOLPHIN_SHARED_MEMORY_REQUIRED');
   }
@@ -137,6 +137,7 @@ export function attachContentBridge(reader, reportFailure) {
       !Number.isSafeInteger(reader.sizeBytes) || reader.sizeBytes < 1) {
     throw Error('CONTENT_IO_ABI_MISMATCH');
   }
+  const onIo = typeof options === 'function' ? options : options?.onIo;
 
   const sizeBytes = reader.sizeBytes;
   const sab = new SharedArrayBuffer(CONTENT_IO_SAB_BYTES);
@@ -154,6 +155,10 @@ export function attachContentBridge(reader, reportFailure) {
   let activeController = null;
   let fallbackTimer = 0;
   let scratchBuf = null;
+  let activeCount = 0;
+
+  const isAbortedError = (error) =>
+    error?.code === 'ABORTED' || error?.message === 'CONTENT_IO_ABORTED';
 
   const reportFatal = (error) => {
     if (closed || failed) {
@@ -190,6 +195,10 @@ export function attachContentBridge(reader, reportFailure) {
 
     const controller = new AbortController();
     activeController = controller;
+    activeCount += 1;
+    if (activeCount === 1) {
+      onIo?.('start');
+    }
     try {
       if (!scratchBuf || scratchBuf.byteLength < clampedLength) {
         scratchBuf = new Uint8Array(Math.min(DATA_CAPACITY_BYTES, Math.max(clampedLength, 256 * 1024)));
@@ -197,11 +206,13 @@ export function attachContentBridge(reader, reportFailure) {
       const scratch = scratchBuf.subarray(0, clampedLength);
       const got = await cancellable(reader.readInto(offset, scratch, controller.signal), controller.signal);
       if (closed || controller.signal.aborted) {
+        onIo?.('error', Error('CONTENT_IO_ABORTED'));
         completeRequest(E_CANCELLED);
         return;
       }
       if (got !== clampedLength) {
         const err = Error('CONTENT_IO_LENGTH_MISMATCH');
+        onIo?.('error', err);
         completeRequest(E_IO);
         reportFatal(err);
         return;
@@ -209,15 +220,20 @@ export function attachContentBridge(reader, reportFailure) {
       dataU8.set(scratch, 0);
       completeRequest(clampedLength);
     } catch (error) {
+      onIo?.('error', error);
       if (closed || controller.signal.aborted) {
         completeRequest(E_CANCELLED);
         return;
       }
-      completeRequest(E_IO);
+      completeRequest(isAbortedError(error) ? E_CANCELLED : E_IO);
       reportFatal(error);
     } finally {
       if (activeController === controller) {
         activeController = null;
+      }
+      activeCount = Math.max(0, activeCount - 1);
+      if (activeCount === 0) {
+        onIo?.('end');
       }
     }
   };
@@ -263,6 +279,9 @@ export function attachContentBridge(reader, reportFailure) {
   return {
     sab,
     sizeBytes,
+    isIoActive() {
+      return activeCount > 0;
+    },
     close() {
       if (closed) {
         return;
@@ -288,7 +307,7 @@ export function attachContentBridge(reader, reportFailure) {
  * attachContentBridge(). Safe to invoke inside a Web Worker where Atomics.wait
  * is permitted.
  */
-export function createWorkerContentReader(sab, sizeBytes) {
+export function createWorkerContentReader(sab, sizeBytes, onIo) {
   if (!(sab instanceof SharedArrayBuffer) || sab.byteLength < CONTENT_IO_SAB_BYTES) {
     throw Error('DOLPHIN_CONTENT_BRIDGE_INVALID');
   }
@@ -307,34 +326,42 @@ export function createWorkerContentReader(sab, sizeBytes) {
 
   const readThroughBridge = (pos, target, targetOffset, chunkLen) => {
     if (Atomics.load(i32, H_STATE) === STATE_CLOSED) {
+      onIo?.('error', E_CANCELLED);
       return E_CANCELLED;
     }
-    Atomics.store(i32, H_OFFSET_LO, pos >>> 0);
-    Atomics.store(i32, H_OFFSET_HI, Math.floor(pos / 0x100000000) >>> 0);
-    Atomics.store(i32, H_LENGTH, chunkLen >>> 0);
-    Atomics.store(i32, H_RESULT, 0);
-    Atomics.store(i32, H_STATE, STATE_PENDING);
-    Atomics.add(i32, H_DOORBELL, 1);
-    Atomics.notify(i32, H_DOORBELL);
+    onIo?.('start');
+    try {
+      Atomics.store(i32, H_OFFSET_LO, pos >>> 0);
+      Atomics.store(i32, H_OFFSET_HI, Math.floor(pos / 0x100000000) >>> 0);
+      Atomics.store(i32, H_LENGTH, chunkLen >>> 0);
+      Atomics.store(i32, H_RESULT, 0);
+      Atomics.store(i32, H_STATE, STATE_PENDING);
+      Atomics.add(i32, H_DOORBELL, 1);
+      Atomics.notify(i32, H_DOORBELL);
 
-    while (true) {
-      const state = Atomics.load(i32, H_STATE);
-      if (state !== STATE_PENDING) {
-        break;
+      while (true) {
+        const state = Atomics.load(i32, H_STATE);
+        if (state !== STATE_PENDING) {
+          break;
+        }
+        Atomics.wait(i32, H_STATE, STATE_PENDING);
       }
-      Atomics.wait(i32, H_STATE, STATE_PENDING);
-    }
 
-    const finalState = Atomics.load(i32, H_STATE);
-    const result = Atomics.load(i32, H_RESULT);
-    if (finalState === STATE_CLOSED || result < 0) {
-      return result < 0 ? result : E_CANCELLED;
+      const finalState = Atomics.load(i32, H_STATE);
+      const result = Atomics.load(i32, H_RESULT);
+      if (finalState === STATE_CLOSED || result < 0) {
+        const rc = result < 0 ? result : E_CANCELLED;
+        onIo?.('error', rc);
+        return rc;
+      }
+      if (result > 0) {
+        target.set(dataU8.subarray(0, result), targetOffset);
+      }
+      Atomics.store(i32, H_STATE, STATE_FREE);
+      return result;
+    } finally {
+      onIo?.('end');
     }
-    if (result > 0) {
-      target.set(dataU8.subarray(0, result), targetOffset);
-    }
-    Atomics.store(i32, H_STATE, STATE_FREE);
-    return result;
   };
 
   const getSlab = (slabIndex) => {

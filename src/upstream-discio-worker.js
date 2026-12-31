@@ -9,6 +9,9 @@ import {
   sha256Hex
 } from "./upstream-worker-protocol.js";
 import {
+  H_STATE,
+  HEADER_WORDS,
+  STATE_PENDING,
   createContentIoFs,
   createWorkerContentReader
 } from "../retrom/disc-bridge.mjs";
@@ -164,6 +167,11 @@ let api = null;
 let wgpuDiagnosticQuiet = false;
 let wgpuDiagnosticLogFilter = installWgpuDiagnosticLogFilter({ enabled: false });
 let mounted = false;
+let retromCoreCrashed = false;
+let retromDiscIoAborted = false;
+let retromContentIoDepth = 0;
+let retromContentIoEpoch = 0;
+let retromDiscSabI32 = null;
 let inputMask = 0;
 let workerOwnsCanvas = false;
 let renderCanvas = null;
@@ -1011,7 +1019,7 @@ async function handleMessage(type, payload) {
     case "setCorePaused":
       return setCorePausedRetrom(Boolean(payload.paused));
     case "stopCore":
-      return stopCoreRetrom();
+      return stopCoreRetrom(payload);
     case "setInputMask":
       inputMask = payload.mask >>> 0;
       api?.setInputMask(inputMask);
@@ -1990,8 +1998,13 @@ async function loadCore({
       postStatus(text);
     },
     onAbort: (reason) => {
+      retromCoreCrashed = true;
       recordRendererError("emscripten-abort", reason);
       postStatus(`Emscripten abort: ${reason}`);
+      self.postMessage({
+        type: "coreCrashed",
+        reason: String(reason || "DOLPHIN_CORE_ABORTED")
+      });
     }
   });
 
@@ -2609,12 +2622,35 @@ async function mountFile(file) {
   };
 }
 
+function reportRetromContentIo(phase) {
+  if (phase === "start") {
+    retromContentIoDepth += 1;
+    retromContentIoEpoch += 1;
+  } else if (phase === "error") {
+    retromDiscIoAborted = true;
+    retromCoreCrashed = true;
+  } else {
+    retromContentIoDepth = Math.max(0, retromContentIoDepth - 1);
+    retromContentIoEpoch += 1;
+  }
+}
+
+function isRetromContentIoActive() {
+  return retromContentIoDepth > 0 ||
+    (retromDiscSabI32 !== null && Atomics.load(retromDiscSabI32, H_STATE) === STATE_PENDING);
+}
+
 async function mountContentBridge(payload) {
   if (!moduleInstance || !api) {
     throw new Error("DOLPHIN_CORE_NOT_LOADED");
   }
   const { sab, sizeBytes, name, gcFiles = [], wiiFiles = [], initialWiimoteState = null } = payload ?? {};
-  const reader = createWorkerContentReader(sab, sizeBytes);
+  retromCoreCrashed = false;
+  retromDiscIoAborted = false;
+  retromContentIoDepth = 0;
+  retromContentIoEpoch = 0;
+  const reader = createWorkerContentReader(sab, sizeBytes, reportRetromContentIo);
+  retromDiscSabI32 = new Int32Array(sab, 0, HEADER_WORDS);
   const fs = moduleInstance.FS;
   const safeName = sanitizeDiscFileName(name || "disc.iso");
   const path = `${WORKERFS_MOUNT_DIR}/${safeName}`;
@@ -2656,7 +2692,13 @@ async function mountContentBridge(payload) {
   mounted = true;
 
   const isExecutable = /\.(?:dol|elf|wad)$/i.test(safeName);
-  const discAccepted = Boolean(api.mountDisc(path));
+  let discAccepted;
+  try {
+    discAccepted = Boolean(api.mountDisc(path));
+  } catch (error) {
+    retromCoreCrashed = true;
+    throw error;
+  }
   if (!discAccepted && !isExecutable) {
     throw new Error("DOLPHIN_DISC_REJECTED");
   }
@@ -2677,13 +2719,23 @@ async function mountContentBridge(payload) {
   if (!api.bootDisc) {
     throw new Error("DOLPHIN_BOOT_UNAVAILABLE");
   }
-  coreBoot.accepted = Boolean(api.bootDisc(path));
+  try {
+    coreBoot.accepted = Boolean(api.bootDisc(path));
+  } catch (error) {
+    retromCoreCrashed = true;
+    throw error;
+  }
   if (!coreBoot.accepted) {
     throw new Error("DOLPHIN_BOOT_REJECTED");
   }
   rendererDiagnostics.activeVideoBackend = rendererDiagnostics.configuredVideoBackend || "unknown";
   rendererDiagnostics.videoBackendEvidence = "SetVideoBackend invoked and BootDisc accepted";
-  api.pumpHostJobs?.();
+  try {
+    api.pumpHostJobs?.();
+  } catch (error) {
+    retromCoreCrashed = true;
+    throw error;
+  }
 
   const metadata = metadataPayload();
   return {
@@ -2698,10 +2750,23 @@ async function waitForCoreReady(payload) {
     throw new Error("DOLPHIN_CORE_NOT_LOADED");
   }
   const timeoutMs = Math.max(1000, Math.min(120_000, Number(payload?.timeoutMs) || 30_000));
-  const deadline = performance.now() + timeoutMs;
+  let deadline = performance.now() + timeoutMs;
+  let seenIoEpoch = retromContentIoEpoch;
   let sawStartingOrRunning = false;
   while (performance.now() < deadline) {
-    api.pumpHostJobs?.();
+    if (retromDiscIoAborted || retromCoreCrashed) {
+      throw new Error("DOLPHIN_DISC_IO_ABORTED");
+    }
+    try {
+      api.pumpHostJobs?.();
+    } catch (error) {
+      retromCoreCrashed = true;
+      throw error;
+    }
+    if (retromContentIoEpoch !== seenIoEpoch || isRetromContentIoActive()) {
+      seenIoEpoch = retromContentIoEpoch;
+      deadline = performance.now() + timeoutMs;
+    }
     const stateName = api.getCoreStateName?.() ?? "";
     if (stateName === "Starting" || stateName === "Running" || stateName === "Paused") {
       sawStartingOrRunning = true;
@@ -2734,10 +2799,24 @@ async function saveCheckpointFiles() {
   if (rc !== 1) {
     throw new Error("DOLPHIN_SAVE_STATE_REJECTED");
   }
-  const deadline = performance.now() + 30000;
+  let deadline = performance.now() + 30000;
+  let seenIoEpoch = retromContentIoEpoch;
   let status = 0;
   while (performance.now() < deadline) {
-    api.pumpHostJobs?.();
+    if (retromDiscIoAborted || retromCoreCrashed) {
+      try { fs.unlink(path); } catch {}
+      throw new Error("DOLPHIN_DISC_IO_ABORTED");
+    }
+    try {
+      api.pumpHostJobs?.();
+    } catch (error) {
+      retromCoreCrashed = true;
+      throw error;
+    }
+    if (retromContentIoEpoch !== seenIoEpoch || isRetromContentIoActive()) {
+      seenIoEpoch = retromContentIoEpoch;
+      deadline = performance.now() + 30000;
+    }
     status = api.getSaveStateOpStatus() | 0;
     if (status !== 0) {
       break;
@@ -2812,10 +2891,23 @@ async function loadStateFileChecked(payload) {
   try {
     const rc = api.loadStateFileChecked(path) | 0;
     if (rc === 1) {
-      const deadline = performance.now() + 30000;
+      let deadline = performance.now() + 30000;
+      let seenIoEpoch = retromContentIoEpoch;
       status = 0;
       while (performance.now() < deadline) {
-        api.pumpHostJobs?.();
+        if (retromDiscIoAborted || retromCoreCrashed) {
+          throw new Error("DOLPHIN_DISC_IO_ABORTED");
+        }
+        try {
+          api.pumpHostJobs?.();
+        } catch (error) {
+          retromCoreCrashed = true;
+          throw error;
+        }
+        if (retromContentIoEpoch !== seenIoEpoch || isRetromContentIoActive()) {
+          seenIoEpoch = retromContentIoEpoch;
+          deadline = performance.now() + 30000;
+        }
         status = api.getLoadStateOpStatus() | 0;
         if (status !== 0) {
           break;
@@ -2842,13 +2934,27 @@ async function loadStateFileChecked(payload) {
 }
 
 async function setCorePausedRetrom(paused) {
+  if (retromCoreCrashed || retromDiscIoAborted) {
+    if (paused) {
+      ppcWasmJitCorePaused = true;
+      workletAudioProducer.transition();
+      return { paused: true, skippedNativePause: true, coreStateName: "Crashed" };
+    }
+    throw new Error("DOLPHIN_CORE_ABORTED");
+  }
   if (!api?.setCorePaused) {
     throw new Error("DOLPHIN_PAUSE_UNAVAILABLE");
   }
   ppcWasmJitTimingSuspensions += 1;
   resetPpcWasmJitTiming();
   try {
-    const ok = Boolean(api.setCorePaused(paused ? 1 : 0));
+    let ok;
+    try {
+      ok = Boolean(api.setCorePaused(paused ? 1 : 0));
+    } catch (error) {
+      retromCoreCrashed = true;
+      throw error;
+    }
     if (!ok) {
       throw new Error("DOLPHIN_PAUSE_FAILED");
     }
@@ -2862,13 +2968,16 @@ async function setCorePausedRetrom(paused) {
   }
 }
 
-async function stopCoreRetrom() {
+async function stopCoreRetrom(payload = {}) {
   presentationLoopActive = false;
   cancelWgpuReplayPump();
   workletAudioProducer.stop();
-  try { api?.stopCore?.(); } catch {}
+  const skipNativeStop = Boolean(retromCoreCrashed || retromDiscIoAborted || payload?.skipNativeStop);
+  if (!skipNativeStop) {
+    try { api?.stopCore?.(); } catch { retromCoreCrashed = true; }
+  }
   try { moduleInstance?.PThread?.terminateAllThreads?.(); } catch {}
-  return { stopped: true };
+  return { stopped: true, skippedNativeStop: skipNativeStop };
 }
 
 function configurePresentationQueue(size) {
@@ -3893,7 +4002,13 @@ function runPresentationLoop() {
       }
     }
   } catch (error) {
-    postStatus(error instanceof Error ? error.message : String(error));
+    const message = error instanceof Error ? error.message : String(error);
+    postStatus(message);
+    if (retromDiscSabI32 !== null || retromDiscIoAborted || error instanceof WebAssembly.RuntimeError) {
+      retromCoreCrashed = true;
+      presentationLoopActive = false;
+      self.postMessage({ type: "coreCrashed", reason: message });
+    }
   } finally {
     schedulePresentationLoop();
   }
